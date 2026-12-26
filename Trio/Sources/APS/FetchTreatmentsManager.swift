@@ -14,7 +14,6 @@ final class BaseFetchTreatmentsManager: FetchTreatmentsManager, Injectable {
 
     private var lifetime = Lifetime()
     private let timer = DispatchTimer(timeInterval: 1.minutes.timeInterval)
-    private var backgroundContext = CoreDataStack.shared.newTaskContext()
 
     init(resolver: Resolver) {
         injectServices(resolver)
@@ -26,8 +25,7 @@ final class BaseFetchTreatmentsManager: FetchTreatmentsManager, Injectable {
             .receive(on: processQueue)
             .sink { [weak self] _ in
                 guard let self = self else { return }
-                debug(.nightscout, "FetchTreatmentsManager heartbeat")
-                debug(.nightscout, "Start fetching carbs and temptargets")
+                debug(.nightscout, "Fetching carbs and temp targets")
 
                 Task {
                     do {
@@ -37,8 +35,12 @@ final class BaseFetchTreatmentsManager: FetchTreatmentsManager, Injectable {
 
                         // Store carbs directly (no filtering, as it's done in fetchCarbs)
                         let fetchedCarbs = await carbs
-                        if fetchedCarbs.isNotEmpty {
-                            try await self.carbsStorage.storeCarbs(fetchedCarbs, areFetchedFromRemote: true)
+                        if fetchedCarbs.entries.isNotEmpty {
+                            try await self.carbsStorage.storeCarbs(
+                                fetchedCarbs.entries,
+                                areFetchedFromRemote: true,
+                                nightscoutSiteURL: fetchedCarbs.siteURL
+                            )
                         }
 
                         // Store temp targets directly (no filtering, as it's done in fetchTempTargets)
@@ -55,7 +57,7 @@ final class BaseFetchTreatmentsManager: FetchTreatmentsManager, Injectable {
                                 else {
                                     debug(
                                         .nightscout,
-                                        "Skipping temp target with date: \(tempTarget.date ?? Date.distantPast)"
+                                        "Skipping temp target from \(tempTarget.date ?? Date.distantPast): already stored or a cancel"
                                     )
                                     continue
                                 }
@@ -75,7 +77,7 @@ final class BaseFetchTreatmentsManager: FetchTreatmentsManager, Injectable {
                             Foundation.NotificationCenter.default.post(name: .didUpdateTempTargetConfiguration, object: nil)
                         }
                     } catch {
-                        debug(.default, "\(DebuggingIdentifiers.failed) error in \(#file) \(#function): \(error)")
+                        warning(.nightscout, "Storing carbs or temp targets from Nightscout failed", error: error)
                     }
                 }
             }

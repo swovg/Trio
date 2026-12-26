@@ -1,3 +1,4 @@
+import Foundation
 import LoopKit
 import LoopKitUI
 import SwiftDate
@@ -6,28 +7,24 @@ import SwiftUI
 extension PumpConfig {
     final class StateModel: BaseStateModel<Provider> {
         @Published var setupPump = false
-        private(set) var setupPumpType: PumpType = .minimed
+        private(set) var setupPumpEntry: PumpCatalogEntry?
         @Published var pumpState: PumpDisplayState?
         private(set) var initialSettings: PumpInitialSettings = .default
-        @Published var hasUnacknowledgedAlert: Bool = false
         @Injected() var bluetoothManager: BluetoothStateManager!
+        @Injected() var logExport: LogExport!
 
         override func subscribe() {
             provider.pumpDisplayState
                 .receive(on: DispatchQueue.main)
                 .assign(to: \.pumpState, on: self)
                 .store(in: &lifetime)
-
-            hasUnacknowledgedAlert = provider.hasInitialUnacknowledgedAlerts()
-            provider.unacknowledgedAlertsPublisher
-                .receive(on: DispatchQueue.main)
-                .assign(to: \.hasUnacknowledgedAlert, on: self)
-                .store(in: &lifetime)
-
             Task {
                 let basalSchedule = BasalRateSchedule(
                     dailyItems: await provider.getBasalProfile().map {
-                        RepeatingScheduleValue(startTime: $0.minutes.minutes.timeInterval, value: Double($0.rate))
+                        RepeatingScheduleValue(
+                            startTime: $0.minutes.minutes.timeInterval,
+                            value: Double($0.rate).roundedDouble(toPlaces: 3)
+                        )
                     }
                 )
 
@@ -43,13 +40,9 @@ extension PumpConfig {
             }
         }
 
-        func addPump(_ type: PumpType) {
-            setupPumpType = type
+        func addPump(_ entry: PumpCatalogEntry) {
+            setupPumpEntry = entry
             setupPump = true
-        }
-
-        func ack() {
-            provider.deviceManager.alertHistoryStorage.broadcastAlertUpdates()
         }
     }
 }

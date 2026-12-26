@@ -18,6 +18,15 @@ struct LoopStatusHelpView: View {
                 .foregroundColor(.secondary)
                 .padding(.top, 50)
 
+                // basal testing switches dynamic ISF off, so those terms cannot appear
+                if state.dosingMode == .basalTesting {
+                    DosingModeOverrideNote(
+                        mode: .basalTesting,
+                        message: String(localized: "Dynamic ISF is off, so those terms will not show up.")
+                    )
+                    .padding(.top, 8)
+                }
+
                 List {
                     DefinitionRow(
                         term: String(localized: "Autosens Ratio"),
@@ -236,7 +245,7 @@ struct LoopStatusHelpView: View {
             term: String(localized: "Cone of Uncertainty"),
             definition: VStack(alignment: .leading, spacing: 10) {
                 Text(
-                    "For simplicity reasons, oref's various forecast curves are displayed as a \"Cone of Uncertainty\" that depicts a possible, forecasted range of future glucose fluctuation based on the current data and the algothim's result."
+                    "For simplicity reasons, oref's various forecast curves are displayed as a \"Cone of Uncertainty\" that depicts a possible, forecasted range of future glucose fluctuation based on the current data and the algorithm's result."
                 )
                 Text(
                     "To modify how the forecast is displayed, go to Settings > Features > User Interface > Forecast Display Type."

@@ -21,24 +21,6 @@ extension UserInterfaceSettings {
         @Environment(\.colorScheme) var colorScheme
         @Environment(AppState.self) var appState
 
-        private var glucoseFormatter: NumberFormatter {
-            let formatter = NumberFormatter()
-            formatter.numberStyle = .decimal
-            formatter.maximumFractionDigits = 0
-            if state.units == .mmolL {
-                formatter.maximumFractionDigits = 1
-            }
-            formatter.roundingMode = .halfUp
-            return formatter
-        }
-
-        private var carbsFormatter: NumberFormatter {
-            let formatter = NumberFormatter()
-            formatter.numberStyle = .decimal
-            formatter.maximumFractionDigits = 0
-            return formatter
-        }
-
         var body: some View {
             List {
                 Section(
@@ -61,6 +43,8 @@ extension UserInterfaceSettings {
                                 .font(.footnote)
                                 .foregroundColor(.secondary)
                                 .lineLimit(nil)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
                                 Spacer()
                                 Button(
                                     action: {
@@ -89,7 +73,7 @@ extension UserInterfaceSettings {
                                     },
                                     label: {
                                         HStack {
-                                            Image(systemName: "questionmark.circle")
+                                            Image(systemName: "questionmark.circle").accessibilityLabel(Text("More information"))
                                         }
                                     }
                                 ).buttonStyle(BorderlessButtonStyle())
@@ -116,6 +100,8 @@ extension UserInterfaceSettings {
                             .font(.footnote)
                             .foregroundColor(.secondary)
                             .lineLimit(nil)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                             Spacer()
                             Button(
                                 action: {
@@ -127,20 +113,27 @@ extension UserInterfaceSettings {
                                                     "Set the color scheme for glucose readings on the main glucose graph, live activities, and bolus calculator. Descriptions for each option found below."
                                                 )
                                                 VStack(alignment: .leading, spacing: 5) {
-                                                    Text("Static:").bold()
-                                                    Text("Red = Below Range")
-                                                    Text("Green = In Range")
-                                                    Text("Yellow = Above Range")
-                                                }
-                                                VStack(alignment: .leading, spacing: 5) {
-                                                    Text("Dynamic:").bold()
+                                                    Text("Dynamic (Default):").bold()
                                                     Text("Green = At Target")
                                                     Text(
                                                         "Gradient Red = As readings approach and exceed below target, they gradually become more red."
                                                     )
+                                                    .fixedSize(horizontal: false, vertical: true)
                                                     Text(
                                                         "Gradient Purple = As readings approach and exceed above target, they become more purple."
                                                     )
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                                    GlucoseColorGradientPreview(
+                                                        units: state.units,
+                                                        target: state.currentGlucoseTarget
+                                                    )
+                                                    .padding(.top, 6)
+                                                }
+                                                VStack(alignment: .leading, spacing: 5) {
+                                                    Text("Static:").bold()
+                                                    Text("Red = Below Range")
+                                                    Text("Green = In Range")
+                                                    Text("Purple = Above Range")
                                                 }
                                             }
                                         )
@@ -148,7 +141,7 @@ extension UserInterfaceSettings {
                                 },
                                 label: {
                                     HStack {
-                                        Image(systemName: "questionmark.circle")
+                                        Image(systemName: "questionmark.circle").accessibilityLabel(Text("More information"))
                                     }
                                 }
                             ).buttonStyle(BorderlessButtonStyle())
@@ -161,7 +154,7 @@ extension UserInterfaceSettings {
                     content: {
                         VStack {
                             Toggle("Show X-Axis Grid Lines", isOn: $state.xGridLines)
-                            Toggle("Show Y-Axis Grid Lines", isOn: $state.yGridLines)
+                            Toggle("Show Y-Axis Grid Lines", isOn: $state.yGridLines).padding(.top)
 
                             HStack(alignment: .center) {
                                 Text(
@@ -170,6 +163,8 @@ extension UserInterfaceSettings {
                                 .font(.footnote)
                                 .foregroundColor(.secondary)
                                 .lineLimit(nil)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
                                 Spacer()
                                 Button(
                                     action: {
@@ -182,7 +177,7 @@ extension UserInterfaceSettings {
                                     },
                                     label: {
                                         HStack {
-                                            Image(systemName: "questionmark.circle")
+                                            Image(systemName: "questionmark.circle").accessibilityLabel(Text("More information"))
                                         }
                                     }
                                 ).buttonStyle(BorderlessButtonStyle())
@@ -222,15 +217,31 @@ extension UserInterfaceSettings {
                                     Spacer()
 
                                     Group {
-                                        Text(state.units == .mgdL ? state.low.description : state.low.asMmolL.description)
+                                        Text(state.low.formatted(for: state.units))
                                             .foregroundColor(!displayPickerLowThreshold ? .primary : .accentColor)
 
                                         Text(state.units == .mgdL ? " mg/dL" : " mmol/L").foregroundColor(.secondary)
                                     }
                                 }
+                                .contentShape(Rectangle())
                                 .onTapGesture {
                                     displayPickerLowThreshold.toggle()
                                 }
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(Text("Low Threshold"))
+                                .accessibilityValue(Text(
+                                    state.low.formatted(for: state.units) + " " + state.units.spokenValue
+                                ))
+                                .accessibilityHint(Text(
+                                    displayPickerLowThreshold
+                                        ? String(localized: "Closes the value picker", comment: "Accessibility hint")
+                                        : String(
+                                            localized: "Opens a picker to change this value",
+                                            comment: "Accessibility hint"
+                                        )
+                                ))
+                                .accessibilityAddTraits(.isButton)
+                                .accessibilityAction { displayPickerLowThreshold.toggle() }
                             }
                             .padding(.top)
 
@@ -242,8 +253,7 @@ extension UserInterfaceSettings {
                                         PickerSettingsProvider.shared.generatePickerValues(from: setting, units: state.units),
                                         id: \.self
                                     ) { value in
-                                        let displayValue = state.units == .mgdL ? value : value.asMmolL
-                                        Text("\(displayValue.description)").tag(value)
+                                        Text(value.formatted(for: state.units)).tag(value)
                                     }
                                 }
                                 .pickerStyle(WheelPickerStyle())
@@ -257,15 +267,31 @@ extension UserInterfaceSettings {
                                     Spacer()
 
                                     Group {
-                                        Text(state.units == .mgdL ? state.high.description : state.high.asMmolL.description)
+                                        Text(state.high.formatted(for: state.units))
                                             .foregroundColor(!displayPickerHighThreshold ? .primary : .accentColor)
 
                                         Text(state.units == .mgdL ? " mg/dL" : " mmol/L").foregroundColor(.secondary)
                                     }
                                 }
+                                .contentShape(Rectangle())
                                 .onTapGesture {
                                     displayPickerHighThreshold.toggle()
                                 }
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(Text("High Threshold"))
+                                .accessibilityValue(Text(
+                                    state.high.formatted(for: state.units) + " " + state.units.spokenValue
+                                ))
+                                .accessibilityHint(Text(
+                                    displayPickerHighThreshold
+                                        ? String(localized: "Closes the value picker", comment: "Accessibility hint")
+                                        : String(
+                                            localized: "Opens a picker to change this value",
+                                            comment: "Accessibility hint"
+                                        )
+                                ))
+                                .accessibilityAddTraits(.isButton)
+                                .accessibilityAction { displayPickerHighThreshold.toggle() }
                             }
                             .padding(.top)
 
@@ -276,8 +302,7 @@ extension UserInterfaceSettings {
                                         PickerSettingsProvider.shared.generatePickerValues(from: setting, units: state.units),
                                         id: \.self
                                     ) { value in
-                                        let displayValue = state.units == .mgdL ? value : value.asMmolL
-                                        Text("\(displayValue.description)").tag(value)
+                                        Text(value.formatted(for: state.units)).tag(value)
                                     }
                                 }
                                 .pickerStyle(WheelPickerStyle())
@@ -286,9 +311,11 @@ extension UserInterfaceSettings {
 
                             HStack(alignment: .center) {
                                 Text(
-                                    "Set low and high glucose values for the main screen, watch app and live activity glucose graph."
+                                    "Set low and high glucose values for the main screen, watch app, live activity, and contact image colors."
                                 )
                                 .lineLimit(nil)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .font(.footnote)
                                 .foregroundColor(.secondary)
 
@@ -300,10 +327,13 @@ extension UserInterfaceSettings {
                                             AnyView(
                                                 VStack(alignment: .leading, spacing: 10) {
                                                     Text(
-                                                        "Default values are based on internationally accepted Time in Range values of \(state.units == .mgdL ? "70" : 70.formattedAsMmolL)-\(state.units == .mgdL ? "180" : 180.formattedAsMmolL) \(state.units.rawValue)."
+                                                        "Default values are based on internationally accepted Time in Range values of \(70.formatted(for: state.units))-\(180.formatted(for: state.units)) \(state.units.rawValue)."
                                                     ).bold()
                                                     Text(
-                                                        "Adjust these values if you would like the statistics to reflect different values than the internationally accepted Time In Range values used as the default."
+                                                        "These thresholds drive the chart band colors, statistics in-range buckets, Live Activity colors, and Contact Image colors."
+                                                    )
+                                                    Text(
+                                                        "To configure when alarms fire (urgent low / low / high / forecasted low), open Glucose Alarms."
                                                     )
                                                     Text("Note: These values are not used to calculate insulin dosing.")
                                                 }
@@ -313,7 +343,7 @@ extension UserInterfaceSettings {
                                     },
                                     label: {
                                         HStack {
-                                            Image(systemName: "questionmark.circle")
+                                            Image(systemName: "questionmark.circle").accessibilityLabel(Text("More information"))
                                         }
                                     }
                                 ).buttonStyle(BorderlessButtonStyle())
@@ -340,6 +370,8 @@ extension UserInterfaceSettings {
                             .font(.footnote)
                             .foregroundColor(.secondary)
                             .lineLimit(nil)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                             Spacer()
                             Button(
                                 action: {
@@ -368,7 +400,7 @@ extension UserInterfaceSettings {
                                 },
                                 label: {
                                     HStack {
-                                        Image(systemName: "questionmark.circle")
+                                        Image(systemName: "questionmark.circle").accessibilityLabel(Text("More information"))
                                     }
                                 }
                             ).buttonStyle(BorderlessButtonStyle())
@@ -394,6 +426,8 @@ extension UserInterfaceSettings {
                             .font(.footnote)
                             .foregroundColor(.secondary)
                             .lineLimit(nil)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                             Spacer()
                             Button(
                                 action: {
@@ -410,7 +444,7 @@ extension UserInterfaceSettings {
                                 },
                                 label: {
                                     HStack {
-                                        Image(systemName: "questionmark.circle")
+                                        Image(systemName: "questionmark.circle").accessibilityLabel(Text("More information"))
                                     }
                                 }
                             ).buttonStyle(BorderlessButtonStyle())
@@ -438,6 +472,8 @@ extension UserInterfaceSettings {
                                 .font(.footnote)
                                 .foregroundColor(.secondary)
                                 .lineLimit(nil)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
                                 Spacer()
                                 Button(
                                     action: {
@@ -452,7 +488,7 @@ extension UserInterfaceSettings {
                                     },
                                     label: {
                                         HStack {
-                                            Image(systemName: "questionmark.circle")
+                                            Image(systemName: "questionmark.circle").accessibilityLabel(Text("More information"))
                                         }
                                     }
                                 ).buttonStyle(BorderlessButtonStyle())
@@ -465,65 +501,60 @@ extension UserInterfaceSettings {
                     VStack(alignment: .leading) {
                         Picker(
                             selection: $state.timeInRangeType,
-                            label: Text("Time in Range Type").multilineTextAlignment(.leading)
+                            label: Text("TIR Lower Threshold").multilineTextAlignment(.leading)
                         ) {
                             ForEach(TimeInRangeType.allCases) { selection in
-                                Text(selection.displayName).tag(selection)
+                                Text(selection.displayName(for: state.units)).tag(selection)
                             }
                         }.padding(.top)
 
                         HStack(alignment: .center) {
                             Text(
-                                "Choose type of time in range to be used for Trio's statistics."
+                                "Choose the preferred lower threshold for Time in Range statistics."
                             )
                             .font(.footnote)
                             .foregroundColor(.secondary)
                             .lineLimit(nil)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                             Spacer()
                             Button(
                                 action: {
-                                    hintLabel = String(localized: "Time in Range Type")
+                                    hintLabel = String(localized: "TIR Lower Threshold")
                                     selectedVerboseHint =
                                         AnyView(
                                             VStack(
                                                 alignment: .leading,
                                                 spacing: 10
                                             ) {
-                                                Text(
-                                                    "Choose which type of time in range Trio should adopt for all its statistical charts and displays:"
-                                                )
+                                                let tirUpperThreshold = 180.formatted(withUnits: state.units)
+                                                let titrUpperThreshold = 140.formatted(withUnits: state.units)
+                                                Text(String(
+                                                    localized: "Choose the preferred lower threshold for Time in Range statistics across all charts and displays. This applies to both Time in Range (TIR, upper threshold of \(tirUpperThreshold)) and Time in Tight Range (TITR, upper threshold of \(titrUpperThreshold)).",
+                                                    comment: "Explains that the lower threshold applies to both TIR and TITR"
+                                                ))
                                                 VStack(
                                                     alignment: .leading,
                                                     spacing: 5
                                                 ) {
-                                                    Text(
-                                                        "Time in Tight Range (TITR):"
-                                                    )
-                                                    .bold()
-                                                    let titrBottomThreshold =
-                                                        "\(state.units == .mgdL ? Decimal(70) : 70.asMmolL)"
-                                                    let titrTopThreshold =
-                                                        "\(state.units == .mgdL ? Decimal(140) : 140.asMmolL)"
+                                                    Text("Standard:").bold()
+                                                    let standardLowerThreshold = TimeInRangeType.timeInTightRange
+                                                        .bottomThreshold.formatted(withUnits: state.units)
                                                     Text(String(
-                                                        localized: "Uses the fairly established Time in Tight Range definition, which is defined as time between \(titrBottomThreshold) and \(titrTopThreshold)  \(state.units.rawValue).",
-                                                        comment: "Time in Tight Range (TITR) verbose hint description"
+                                                        localized: "Uses the established lower threshold of \(standardLowerThreshold).",
+                                                        comment: "Standard lower range threshold description"
                                                     ))
                                                 }
                                                 VStack(
                                                     alignment: .leading,
                                                     spacing: 5
                                                 ) {
-                                                    Text(
-                                                        "Time in Normoglycemia (TING):"
-                                                    )
-                                                    .bold()
-                                                    let tingBottomThreshold =
-                                                        "\(state.units == .mgdL ? Decimal(63) : 63.asMmolL)"
-                                                    let tingTopThreshold =
-                                                        "\(state.units == .mgdL ? Decimal(140) : 140.asMmolL)"
+                                                    Text("Extended:").bold()
+                                                    let extendedLowerThreshold = TimeInRangeType.timeInNormoglycemia
+                                                        .bottomThreshold.formatted(withUnits: state.units)
                                                     Text(String(
-                                                        localized: "Uses the very new – first discussed at ATTD 2025 in Amsterdam, NL – Time in Normoglycemia definition, which adopts its range as all values between the normoglycemic minimum threshold (\(tingBottomThreshold) \(state.units.rawValue)) and \(tingTopThreshold) \(state.units.rawValue).",
-                                                        comment: "Time in Normoglycemia (TING) verbose hint description"
+                                                        localized: "Uses the newer Time in Normoglycemia (TING) lower threshold of \(extendedLowerThreshold).",
+                                                        comment: "Extended lower range threshold description"
                                                     ))
                                                 }
                                             }
@@ -532,13 +563,97 @@ extension UserInterfaceSettings {
                                 },
                                 label: {
                                     HStack {
-                                        Image(systemName: "questionmark.circle")
+                                        Image(systemName: "questionmark.circle").accessibilityLabel(Text("More information"))
                                     }
                                 }
                             ).buttonStyle(BorderlessButtonStyle())
                         }.padding(.top)
                     }.padding(.bottom)
-                }.settingsSearchTarget(label: String(localized: "Time in Range Type"))
+                }.settingsSearchTarget(label: String(localized: "TIR Lower Threshold"))
+
+                Section {
+                    VStack(alignment: .leading) {
+                        Picker(
+                            selection: $state.homeStatsPanelFace,
+                            label: Text("Home Statistics Panel").multilineTextAlignment(.leading)
+                        ) {
+                            ForEach(HomeStatsPanelFace.allCases) { selection in
+                                Text(selection.displayName).tag(selection)
+                            }
+                        }.padding(.top)
+
+                        HStack(alignment: .center) {
+                            Text(
+                                "Choose what the statistics panel on the home screen displays."
+                            )
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                            .lineLimit(nil)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                            Button(
+                                action: {
+                                    hintLabel = String(localized: "Home Statistics Panel")
+                                    selectedVerboseHint =
+                                        AnyView(
+                                            Text(
+                                                "Choose what the statistics panel on the home screen shows by default. Tapping the panel always opens the full statistics view.\n\nTime in Range: your time in range percentage with a glucose distribution bar.\n\nDistribution Bar Only: just the glucose distribution bar, without the percentage.\n\nAverages: your average glucose and GMI (Glucose Management Index).\n\nHide Statistics: shows no data at all, just a \"View Statistics\" shortcut.\n\nThe numbers cover the time span set in Home Statistics Range."
+                                            )
+                                        )
+                                    shouldDisplayHint.toggle()
+                                },
+                                label: {
+                                    HStack {
+                                        Image(systemName: "questionmark.circle").accessibilityLabel(Text("More information"))
+                                    }
+                                }
+                            ).buttonStyle(BorderlessButtonStyle())
+                        }.padding(.top)
+                    }.padding(.bottom)
+                }.settingsSearchTarget(label: String(localized: "Home Statistics Panel"))
+
+                Section {
+                    VStack(alignment: .leading) {
+                        Picker(
+                            selection: $state.homeStatsPanelRange,
+                            label: Text("Home Statistics Range").multilineTextAlignment(.leading)
+                        ) {
+                            ForEach(HomeStatsPanelRange.allCases) { selection in
+                                Text(selection.displayName).tag(selection)
+                            }
+                        }.padding(.top)
+
+                        HStack(alignment: .center) {
+                            Text(
+                                "Choose the time span the home statistics panel covers."
+                            )
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                            .lineLimit(nil)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                            Button(
+                                action: {
+                                    hintLabel = String(localized: "Home Statistics Range")
+                                    selectedVerboseHint =
+                                        AnyView(
+                                            Text(
+                                                "Choose how far back the statistics panel on the home screen looks. The full statistics view opens on the same time span.\n\nToday: from midnight until now.\n\nLast 24 Hours: the past 24 hours.\n\nLast 7 Days: the past 7 days.\n\nLast Month: the past month.\n\nLast 3 Months: the past 3 months.\n\nThe panel's wording follows your choice, for example \"Time in Range last 7 days\"."
+                                            )
+                                        )
+                                    shouldDisplayHint.toggle()
+                                },
+                                label: {
+                                    HStack {
+                                        Image(systemName: "questionmark.circle").accessibilityLabel(Text("More information"))
+                                    }
+                                }
+                            ).buttonStyle(BorderlessButtonStyle())
+                        }.padding(.top)
+                    }.padding(.bottom)
+                }.settingsSearchTarget(label: String(localized: "Home Statistics Range"))
 
                 SettingInputSection(
                     decimalValue: $state.carbsRequiredThreshold,
@@ -557,7 +672,7 @@ extension UserInterfaceSettings {
                     conditionalLabel: String(localized: "Carbs Required Threshold"),
                     miniHint: String(localized: "Show carbs required as a red icon on the main graph icon."),
                     verboseHint: Text(
-                        "Turning this on will show the grams of carbs needed to prevent a low as a notification badge on the Trio home screen located above the main icon.\n\nOnce enabled, set the Carbs Required Threshold to the lowest number of carbs you'd like to be recommended. A recommendation will not be given if carbs required is below this number.\n\nNote: The carbs suggested with this feature are to be used as a recommendation, not as a requirement. Depending on the current accuracy of your sensor and the accuracy of your settings, the suggested carbs can vary widely. Use your best judgement before injesting the suggested quanitity of carbs."
+                        "Turning this on will show the grams of carbs needed to prevent a low as a notification badge on the Trio home screen located above the main icon.\n\nOnce enabled, set the Carbs Required Threshold to the lowest number of carbs you'd like to be recommended. A recommendation will not be given if carbs required is below this number.\n\nNote: The carbs suggested with this feature are to be used as a recommendation, not as a requirement. Depending on the current accuracy of your sensor and the accuracy of your settings, the suggested carbs can vary widely. Use your best judgement before ingesting the suggested quantity of carbs."
                     ),
                     headerText: String(localized: "Carbs Required Badge")
                 )
@@ -602,5 +717,85 @@ extension UserInterfaceSettings {
             .navigationBarTitleDisplayMode(.automatic)
             .settingsHighlightScroll()
         }
+    }
+}
+
+/// Illustrative bar that samples `getDynamicGlucoseColor` across the glucose range,
+/// so the hint shows exactly how the dynamic scheme colors readings from low to high.
+private struct GlucoseColorGradientPreview: View {
+    let units: GlucoseUnits
+    // User's current glucose target — the green peak of the dynamic sweep.
+    let target: Decimal
+
+    private let minGlucose: Decimal = 40
+    private let maxGlucose: Decimal = 250
+
+    // Fixed anchors the dynamic scheme uses on the glucose graph: solid red at/below,
+    // solid purple at/above, sweeping red → green → purple between them.
+    private let hardCodedLow: Decimal = 55
+    private let hardCodedHigh: Decimal = 220
+
+    private var markerValues: [Decimal] {
+        [hardCodedLow, target, hardCodedHigh]
+    }
+
+    private var gradientStops: [Gradient.Stop] {
+        let steps = 60
+        return (0 ... steps).map { step in
+            let location = Double(step) / Double(steps)
+            let value = minGlucose + (maxGlucose - minGlucose) * Decimal(location)
+            return Gradient.Stop(
+                color: getDynamicGlucoseColor(
+                    glucoseValue: value,
+                    highGlucoseColorValue: hardCodedHigh,
+                    lowGlucoseColorValue: hardCodedLow,
+                    targetGlucose: target,
+                    glucoseColorScheme: .dynamicColor
+                ),
+                location: location
+            )
+        }
+    }
+
+    private func fraction(of value: Decimal) -> CGFloat {
+        let raw = (value - minGlucose) / (maxGlucose - minGlucose)
+        return min(max(CGFloat(truncating: raw as NSNumber), 0), 1)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(LinearGradient(
+                    gradient: Gradient(stops: gradientStops),
+                    startPoint: .leading,
+                    endPoint: .trailing
+                ))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
+                .frame(height: 26)
+                .shadow(color: .black.opacity(0.18), radius: 3, y: 1)
+
+            GeometryReader { geo in
+                ZStack(alignment: .topLeading) {
+                    ForEach(markerValues, id: \.self) { value in
+                        marker(value, at: fraction(of: value), width: geo.size.width)
+                    }
+                }
+            }
+            .frame(height: 22)
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func marker(_ value: Decimal, at fraction: CGFloat, width: CGFloat) -> some View {
+        VStack(spacing: 1) {
+            Image(systemName: "arrowtriangle.up.fill")
+                .font(.system(size: 7))
+                .foregroundColor(.primary.opacity(0.55))
+            Text(value.formatted(for: units))
+                .font(.caption2)
+                .foregroundColor(.secondary)
+        }
+        .fixedSize()
+        .position(x: min(max(width * fraction, 12), width - 12), y: 11)
     }
 }

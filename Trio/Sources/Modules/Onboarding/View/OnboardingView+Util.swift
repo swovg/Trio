@@ -34,7 +34,7 @@ enum OnboardingChapter: Int, CaseIterable {
         switch self {
         case .prepareTrio:
             return String(
-                localized: "Configure diagnostics sharing, optionally sync with Nightscout, and enter essentials."
+                localized: "Optionally sync with Nightscout and enter essentials."
             )
         case .therapySettings:
             return String(
@@ -74,7 +74,7 @@ enum OnboardingChapter: Int, CaseIterable {
         switch self {
         case .prepareTrio:
             return String(
-                localized: "App diagnostics sharing, Nightscout setup, and unit and pump model selection are all complete."
+                localized: "Nightscout setup and unit and pump model selection are all complete."
             )
         case .therapySettings:
             return String(
@@ -97,7 +97,6 @@ enum OnboardingStep: Int, CaseIterable, Identifiable, Equatable {
     case welcome
     case startupInfo
     case overview
-    case diagnostics
     case nightscout
     case unitSelection
     case glucoseTarget
@@ -128,8 +127,6 @@ enum OnboardingStep: Int, CaseIterable, Identifiable, Equatable {
             return String(localized: "Startup Guide")
         case .overview:
             return String(localized: "Overview")
-        case .diagnostics:
-            return String(localized: "Diagnostics")
         case .nightscout:
             return String(localized: "Nightscout")
         case .unitSelection:
@@ -175,10 +172,6 @@ enum OnboardingStep: Int, CaseIterable, Identifiable, Equatable {
         case .overview:
             return String(
                 localized: "Trio's Onboarding takes about 15-30 minutes to complete. We'll guide you through each step."
-            )
-        case .diagnostics:
-            return String(
-                localized: "By default, Trio collects crash reports and other anonymized data related to errors, exceptions, and overall app performance."
             )
         case .nightscout:
             return String(
@@ -244,8 +237,6 @@ enum OnboardingStep: Int, CaseIterable, Identifiable, Equatable {
             return "list.bullet.clipboard.fill"
         case .overview:
             return "checklist.unchecked"
-        case .diagnostics:
-            return "waveform.badge.magnifyingglass"
         case .nightscout:
             return "owl"
         case .unitSelection:
@@ -301,7 +292,6 @@ enum OnboardingStep: Int, CaseIterable, Identifiable, Equatable {
              .bluetooth,
              .completed,
              .deliveryLimits,
-             .diagnostics,
              .nightscout,
              .notifications,
              .overview,
@@ -462,102 +452,20 @@ enum DeliveryLimitSubstep: Int, CaseIterable, Identifiable {
                     }
                     VStack(alignment: .leading, spacing: 5) {
                         Text(
-                            "If your glucose target is \(units == .mgdL ? "110" : 110.formattedAsMmolL) \(units.rawValue), Trio will use a safety threshold of \(units == .mgdL ? "75" : 75.formattedAsMmolL) \(units.rawValue), unless you set Minimum Safety Threshold to something > \(units == .mgdL ? "75" : 75.formattedAsMmolL) \(units.rawValue)."
+                            "If your glucose target is \(110.formatted(for: units)) \(units.rawValue), Trio will use a safety threshold of \(75.formatted(for: units)) \(units.rawValue), unless you set Minimum Safety Threshold to something > \(75.formatted(for: units)) \(units.rawValue)."
                         )
                         Text(
-                            "\(units == .mgdL ? "110" : 110.formattedAsMmolL) - 0.5 × (\(units == .mgdL ? "110" : 110.formattedAsMmolL) - \(units == .mgdL ? "40" : 40.formattedAsMmolL)) = \(units == .mgdL ? "75" : 75.formattedAsMmolL)"
+                            "\(110.formatted(for: units)) - 0.5 × (\(110.formatted(for: units)) - \(40.formatted(for: units))) = \(75.formatted(for: units))"
                         )
                     }
                     Text(
-                        "This setting is limited to values between \(units == .mgdL ? "60" : 60.formattedAsMmolL) - \(units == .mgdL ? "120" : 120.formattedAsMmolL) \(units.rawValue)"
+                        "This setting is limited to values between \(60.formatted(for: units)) - \(120.formatted(for: units)) \(units.rawValue)"
                     )
                     Text(
                         "Note: Basal may be resumed if there is negative IOB and glucose is rising faster than the forecast."
                     )
                 }
             }
-        }
-    }
-}
-
-/// Three-state diagnostics-sharing consent.
-///
-/// Maps to a pair of independent `Bool?` flags in `PropertyPersistentFlags`:
-/// `diagnosticsSharingEnabled` (Crashlytics) and `telemetryEnabled` (the
-/// anonymous-usage POST). See `TelemetryClient`.
-enum DiagnosticsSharingOption: String, Equatable, CaseIterable, Identifiable {
-    case full
-    case crashOnly
-    case disabled
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .full:
-            return String(localized: "Enable Full Sharing")
-        case .crashOnly:
-            return String(localized: "Crash Reports Only")
-        case .disabled:
-            return String(localized: "Disable Sharing")
-        }
-    }
-
-    var caption: String {
-        switch self {
-        case .full:
-            return String(localized: "Share anonymous crash reports + usage data.")
-        case .crashOnly:
-            return String(localized: "Share only crash reports — no usage data.")
-        case .disabled:
-            return String(localized: "Do not share any diagnostic data.")
-        }
-    }
-
-    var crashlyticsEnabled: Bool {
-        switch self {
-        case .crashOnly,
-             .full: return true
-        case .disabled: return false
-        }
-    }
-
-    var telemetryEnabled: Bool {
-        switch self {
-        case .full: return true
-        case .crashOnly,
-             .disabled: return false
-        }
-    }
-
-    init(crashlyticsEnabled: Bool, telemetryEnabled: Bool) {
-        switch (crashlyticsEnabled, telemetryEnabled) {
-        case (true, true): self = .full
-        case (true, false): self = .crashOnly
-        case (false, true): self = .full // unreachable in normal flow
-        case (false, false): self = .disabled
-        }
-    }
-}
-
-enum PumpOptionForOnboardingUnits: String, Equatable, CaseIterable, Identifiable {
-    case minimed
-    case omni
-    case dana
-    case medtrum
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .minimed:
-            return "Medtronic"
-        case .omni:
-            return "All Omnipod Types"
-        case .dana:
-            return "Dana (RS/-i)"
-        case .medtrum:
-            return "Medtrum Nano"
         }
     }
 }
@@ -620,10 +528,12 @@ struct BulletPoint: View {
     var body: some View {
         HStack(alignment: .top) {
             Text("•")
+                .accessibilityHidden(true)
             Text(text)
                 .fixedSize(horizontal: false, vertical: true)
                 .multilineTextAlignment(.leading)
         }
+        .accessibilityElement(children: .combine)
     }
 }
 

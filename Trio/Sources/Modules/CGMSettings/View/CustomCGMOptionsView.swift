@@ -1,3 +1,4 @@
+import LoopKit
 import LoopKitUI
 import SwiftUI
 import Swinject
@@ -21,6 +22,30 @@ extension CGMSettings {
         @State private var period: Double = UserDefaults.standard.double(forKey: "GlucoseSimulator_Period")
         @State private var noiseAmplitude: Double = UserDefaults.standard.double(forKey: "GlucoseSimulator_NoiseAmplitude")
         @State private var produceStaleValues: Bool = UserDefaults.standard.bool(forKey: "GlucoseSimulator_ProduceStaleValues")
+
+        /// Drives the synthetic `cgmStatusHighlight`
+        @State private var simulatedScenarioRaw: String = UserDefaults.standard
+            .string(forKey: "GlucoseSimulator.simulatedScenario") ?? SimulatedSensorScenario.runningNormally.rawValue
+
+        /// Routes "open URL failed" warnings through `TrioAlertManager` so
+        /// they share the same in-app banner UI as the rest of the alert
+        /// pipeline (no more SwiftMessages roundtrip).
+        private func warnOpenFailed(identifier: String, title: String, body: String) {
+            let content = Alert.Content(
+                title: title,
+                body: body,
+                acknowledgeActionButtonLabel: String(localized: "OK")
+            )
+            let alert = Alert(
+                identifier: Alert.Identifier(managerIdentifier: "trio.cgmSettings", alertIdentifier: identifier),
+                foregroundContent: content,
+                backgroundContent: content,
+                trigger: .immediate,
+                interruptionLevel: .active,
+                sound: nil
+            )
+            resolver.resolve(TrioAlertManager.self)?.issueAlert(alert)
+        }
 
         // Initialize state variables with defaults if needed
         private func initializeSimulatorSettings() {
@@ -55,33 +80,26 @@ extension CGMSettings {
                         if cgmCurrent.type == .nightscout {
                             nightscoutSection
                         } else if cgmCurrent.type == .xdrip {
-                            xDripConfigurationSection
+                            XDrip4iOSSettingsView(
+                                state: state,
+                                cgmCurrent: cgmCurrent,
+                                openApp: openApp
+                            )
                         } else if cgmCurrent.type == .simulator {
                             simulatorConfigurationSection
                         }
 
-                        if let appURL = cgmCurrent.type.appURL {
+                        if cgmCurrent.type != .xdrip, let appURL = cgmCurrent.type.appURL {
                             Section {
-                                Button {
-                                    UIApplication.shared.open(appURL, options: [:]) { success in
-                                        if !success {
-                                            self.router.alertMessage
-                                                .send(MessageContent(
-                                                    content: "Unable to open the app",
-                                                    type: .warning
-                                                ))
-                                        }
-                                    }
-                                }
-
-                                label: {
+                                Button { openApp(appURL) } label: {
                                     Label(
                                         "Open \(cgmCurrent.displayName)",
                                         systemImage: "waveform.path.ecg.rectangle"
                                     ).font(.title3)
-                                        .padding() }
-                                    .frame(maxWidth: .infinity, alignment: .center)
-                                    .buttonStyle(.bordered)
+                                        .padding()
+                                }
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .buttonStyle(.bordered)
                             }.listRowBackground(Color.clear)
                         }
                     }
@@ -105,19 +123,32 @@ extension CGMSettings {
                 }
                 .scrollContentBackground(.hidden)
                 .background(appState.trioBackgroundColor(for: colorScheme))
-                .confirmationDialog("Delete CGM", isPresented: $shouldDisplayDeletionConfirmation) {
-                    Button(role: .destructive) {
-                        deleteCGM()
-                    } label: {
-                        Text("Delete \(cgmCurrent.displayName)")
-                            .font(.headline)
-                            .tint(.red)
-                    }
-                } message: { Text("Are you sure you want to delete \(cgmCurrent.displayName)?") }
+                .glassActionSheet(
+                    "Delete CGM",
+                    message: Text("Are you sure you want to delete \(cgmCurrent.displayName)?"),
+                    isPresented: $shouldDisplayDeletionConfirmation,
+                    actions: [
+                        GlassSheetAction("Delete \(cgmCurrent.displayName)", role: .destructive) {
+                            deleteCGM()
+                        }
+                    ]
+                )
                 .onAppear {
                     if cgmCurrent.type == .simulator {
                         initializeSimulatorSettings()
                     }
+                }
+            }
+        }
+
+        private func openApp(_ url: URL) {
+            UIApplication.shared.open(url, options: [:]) { success in
+                if !success {
+                    warnOpenFailed(
+                        identifier: "cgm.app.open.failed",
+                        title: String(localized: "Open failed"),
+                        body: String(localized: "Unable to open the app")
+                    )
                 }
             }
         }
@@ -152,11 +183,11 @@ extension CGMSettings {
                         Button {
                             UIApplication.shared.open(url, options: [:]) { success in
                                 if !success {
-                                    self.router.alertMessage
-                                        .send(MessageContent(
-                                            content: "No URL available",
-                                            type: .warning
-                                        ))
+                                    warnOpenFailed(
+                                        identifier: "nightscout.open.failed",
+                                        title: String(localized: "Open failed"),
+                                        body: String(localized: "No URL available")
+                                    )
                                 }
                             }
                         }
@@ -172,47 +203,6 @@ extension CGMSettings {
                     .listRowBackground(Color.clear)
                 }
             }
-        }
-
-        var xDripConfigurationSection: some View {
-            Section(
-                header: Text("Configuration"),
-                content: {
-                    VStack(alignment: .leading) {
-                        if let cgmTransmitterDeviceAddress = UserDefaults.standard
-                            .cgmTransmitterDeviceAddress
-                        {
-                            Text("CGM address :").padding(.top)
-                            Text(cgmTransmitterDeviceAddress)
-                        } else {
-                            Text("CGM is not used as heartbeat.").padding(.top)
-                        }
-
-                        HStack(alignment: .center) {
-                            Text(
-                                "A heartbeat tells Trio to start a loop cycle. This is required for closed loop."
-                            )
-                            .font(.footnote)
-                            .foregroundStyle(Color.secondary)
-                            .lineLimit(nil)
-                            Spacer()
-                        }.padding(.vertical)
-
-                        if let link = cgmCurrent.type.externalLink {
-                            Button {
-                                UIApplication.shared.open(link, options: [:], completionHandler: nil)
-                            } label: {
-                                HStack {
-                                    Text("About this source")
-                                    Spacer()
-                                    Image(systemName: "chevron.right")
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                }
-            ).listRowBackground(Color.chart)
         }
 
         var simulatorConfigurationSection: some View {
@@ -261,6 +251,37 @@ extension CGMSettings {
                     }
                 }.listRowBackground(Color.chart)
 
+                Section(
+                    header: Text("Sensor Lifecycle Scenario"),
+                    footer: Text(
+                        "Drives the outer-ring + tag on the home screen's glucose bobble."
+                    )
+                ) {
+                    Picker("Scenario", selection: $simulatedScenarioRaw) {
+                        ForEach(SimulatedSensorScenario.allCases) { scenario in
+                            Text(scenario.displayName).tag(scenario.rawValue)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .onChange(of: simulatedScenarioRaw) { _, newValue in
+                        UserDefaults.standard.set(newValue, forKey: "GlucoseSimulator.simulatedScenario")
+                        // Push the change through the active simulator
+                        // instance so subjects emit immediately.
+                        if let scenario = SimulatedSensorScenario(rawValue: newValue),
+                           let sim = resolver.resolve(FetchGlucoseManager.self)?.glucoseSource as? GlucoseSimulatorSource
+                        {
+                            sim.applySimulatedScenario(scenario)
+                        }
+                    }
+
+                    if let scenario = SimulatedSensorScenario(rawValue: simulatedScenarioRaw) {
+                        Text(scenario.devNotes)
+                            .font(.footnote)
+                            .foregroundStyle(Color.secondary)
+                            .lineLimit(nil)
+                    }
+                }.listRowBackground(Color.chart)
+
                 if !produceStaleValues {
                     Section {
                         VStack(alignment: .leading, spacing: 10) {
@@ -269,7 +290,7 @@ extension CGMSettings {
 
                                 Spacer()
 
-                                Text(state.units == .mgdL ? centerValue.description : centerValue.formattedAsMmolL).bold()
+                                Text(centerValue.formatted(for: state.units)).bold()
 
                                 Text(state.units.rawValue).foregroundStyle(Color.secondary)
                             }.padding(.top)
@@ -297,7 +318,7 @@ extension CGMSettings {
                                 Spacer()
 
                                 Text("±")
-                                Text(state.units == .mgdL ? amplitude.description : amplitude.formattedAsMmolL).bold()
+                                Text(amplitude.formatted(for: state.units)).bold()
 
                                 Text(state.units.rawValue).foregroundStyle(Color.secondary)
                             }.padding(.top)
@@ -310,7 +331,7 @@ extension CGMSettings {
                                 .padding(.vertical)
 
                             Text(
-                                "Range: \(state.units == .mgdL ? (centerValue - amplitude).description : (centerValue - amplitude).formattedAsMmolL)–\(state.units == .mgdL ? (centerValue + amplitude).description : (centerValue + amplitude).formattedAsMmolL) \(state.units.rawValue)"
+                                "Range: \((centerValue - amplitude).formatted(for: state.units))–\((centerValue + amplitude).formatted(for: state.units)) \(state.units.rawValue)"
                             )
                             .bold()
                             .font(.footnote)
@@ -361,7 +382,7 @@ extension CGMSettings {
 
                                 Text("±")
 
-                                Text(state.units == .mgdL ? noiseAmplitude.description : noiseAmplitude.formattedAsMmolL).bold()
+                                Text(noiseAmplitude.formatted(for: state.units)).bold()
 
                                 Text(state.units.rawValue).foregroundStyle(Color.secondary)
                             }.padding(.top)
@@ -396,7 +417,7 @@ extension CGMSettings {
                     })
                         .frame(maxWidth: .infinity, alignment: .center)
                         .tint(.white)
-                }.listRowBackground(Color.accentColor)
+                }.listRowBackground(Color(.systemBlue))
 
             }.listSectionSpacing(sectionSpacing)
         }
@@ -404,12 +425,13 @@ extension CGMSettings {
         var stickyDeleteButton: some View {
             ZStack {
                 Rectangle()
-                    .frame(width: UIScreen.main.bounds.width, height: 120)
+                    .frame(height: 120)
                     .foregroundStyle(colorScheme == .dark ? Color.bgDarkerDarkBlue : Color.white)
                     .background(.thinMaterial)
                     .opacity(0.8)
                     .clipShape(Rectangle())
                     .padding(.bottom, -55)
+                    .ignoresSafeArea(edges: .horizontal)
 
                 Button(action: {
                     shouldDisplayDeletionConfirmation.toggle()
@@ -418,7 +440,8 @@ extension CGMSettings {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .padding(10)
                 })
-                    .frame(width: UIScreen.main.bounds.width * 0.9, height: 40, alignment: .center)
+                    .containerRelativeFrame(.horizontal) { width, _ in width * 0.9 }
+                    .frame(height: 40)
                     .background(Color(.systemRed))
                     .tint(.white)
                     .clipShape(RoundedRectangle(cornerRadius: 8))

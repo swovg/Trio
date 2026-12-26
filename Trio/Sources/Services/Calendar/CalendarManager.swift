@@ -26,33 +26,6 @@ final class BaseCalendarManager: CalendarManager, Injectable {
     private var subscriptions = Set<AnyCancellable>()
     private var previousDeterminationId: NSManagedObjectID?
 
-    private var glucoseFormatter: NumberFormatter {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        formatter.maximumFractionDigits = 0
-        if settingsManager.settings.units == .mmolL {
-            formatter.minimumFractionDigits = 1
-            formatter.maximumFractionDigits = 1
-        }
-        formatter.roundingMode = .halfUp
-        return formatter
-    }
-
-    private var deltaFormatter: NumberFormatter {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        formatter.maximumFractionDigits = 1
-        formatter.positivePrefix = "+"
-        return formatter
-    }
-
-    private var iobFormatter: NumberFormatter {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        formatter.maximumFractionDigits = 1
-        return formatter
-    }
-
     private var cobFormatter: NumberFormatter {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
@@ -65,7 +38,7 @@ final class BaseCalendarManager: CalendarManager, Injectable {
         setupCurrentCalendar()
 
         coreDataPublisher =
-            changedObjectsOnManagedObjectContextDidSavePublisher()
+            CoreDataStack.shared.entityChangePublisher
                 .receive(on: queue)
                 .share()
                 .eraseToAnyPublisher()
@@ -77,7 +50,6 @@ final class BaseCalendarManager: CalendarManager, Injectable {
         registerSubscribers()
     }
 
-    let backgroundContext = CoreDataStack.shared.newTaskContext()
     let viewContext = CoreDataStack.shared.persistentContainer.viewContext
 
     private func setupCurrentCalendar() {
@@ -119,16 +91,14 @@ final class BaseCalendarManager: CalendarManager, Injectable {
                     if #available(iOS 17.0, *) {
                         EKEventStore().requestFullAccessToEvents { granted, error in
                             if let error = error {
-                                print("Calendar access not granted: \(error)")
-                                warning(.service, "Calendar access not granted", error: error)
+                                warning(.ui, "Calendar access not granted", error: error)
                             }
                             continuation.resume(returning: granted)
                         }
                     } else {
                         EKEventStore().requestAccess(to: .event) { granted, error in
                             if let error = error {
-                                print("Calendar access not granted: \(error)")
-                                warning(.service, "Calendar access not granted", error: error)
+                                warning(.ui, "Calendar access not granted", error: error)
                             }
                             continuation.resume(returning: granted)
                         }
@@ -136,8 +106,7 @@ final class BaseCalendarManager: CalendarManager, Injectable {
                 #else
                     EKEventStore().requestAccess(to: .event) { granted, error in
                         if let error = error {
-                            print("Calendar access not granted: \(error)")
-                            warning(.service, "Calendar access not granted", error: error)
+                            warning(.ui, "Calendar access not granted", error: error)
                         }
                         continuation.resume(returning: granted)
                     }
@@ -156,8 +125,7 @@ final class BaseCalendarManager: CalendarManager, Injectable {
                     return await withCheckedContinuation { continuation in
                         EKEventStore().requestFullAccessToEvents { granted, error in
                             if let error = error {
-                                print("Calendar access not upgraded: \(error)")
-                                warning(.service, "Calendar access not upgraded", error: error)
+                                warning(.ui, "Calendar access not upgraded to full access", error: error)
                             }
                             continuation.resume(returning: granted)
                         }
@@ -167,7 +135,7 @@ final class BaseCalendarManager: CalendarManager, Injectable {
                 }
         #endif
         @unknown default:
-            warning(.service, "Unknown calendar access status")
+            warning(.ui, "Unknown calendar access status")
             return false
         }
     }
@@ -177,9 +145,11 @@ final class BaseCalendarManager: CalendarManager, Injectable {
     }
 
     private func getLastDetermination() async throws -> NSManagedObjectID? {
+        let context = CoreDataStack.shared.newTaskContext()
+        context.name = "getLastDetermination"
         let results = try await CoreDataStack.shared.fetchEntitiesAsync(
             ofType: OrefDetermination.self,
-            onContext: backgroundContext,
+            onContext: context,
             predicate: NSPredicate.predicateFor30MinAgoForDetermination,
             key: "timestamp",
             ascending: false,
@@ -187,7 +157,7 @@ final class BaseCalendarManager: CalendarManager, Injectable {
             propertiesToFetch: ["timestamp", "cob", "iob", "objectID"]
         )
 
-        return try await backgroundContext.perform {
+        return try await context.perform {
             guard let fetchedResults = results as? [[String: Any]] else {
                 throw CoreDataError.fetchError(function: #function, file: #file)
             }
@@ -197,16 +167,18 @@ final class BaseCalendarManager: CalendarManager, Injectable {
     }
 
     private func fetchGlucose() async throws -> [NSManagedObjectID] {
+        let context = CoreDataStack.shared.newTaskContext()
+        context.name = "fetchGlucose"
         let results = try await CoreDataStack.shared.fetchEntitiesAsync(
             ofType: GlucoseStored.self,
-            onContext: backgroundContext,
+            onContext: context,
             predicate: NSPredicate.predicateFor30MinAgo,
             key: "date",
             ascending: false,
             propertiesToFetch: ["objectID", "glucose"]
         )
 
-        return try await backgroundContext.perform {
+        return try await context.perform {
             guard let fetchedResults = results as? [[String: Any]] else {
                 throw CoreDataError.fetchError(function: #function, file: #file)
             }
@@ -263,18 +235,12 @@ final class BaseCalendarManager: CalendarManager, Injectable {
                 glucoseIcon = freshLoop > 15 ? "🚫" : glucoseIcon
             }
 
-            let glucoseText = glucoseFormatter
-                .string(from: Double(
-                    settingsManager.settings.units == .mmolL ? Int(lastGlucoseValue)
-                        .asMmolL : Decimal(lastGlucoseValue)
-                ) as NSNumber)!
-
+            let glucoseText = Decimal(lastGlucoseValue).formatted(for: settingsManager.settings.units)
             let directionText = lastGlucoseObject.directionEnum?.symbol ?? "↔︎"
 
-            let deltaValue = settingsManager.settings.units == .mmolL ? delta.asMmolL : delta
-            let deltaText = deltaFormatter.string(from: deltaValue as NSNumber) ?? "--"
+            let deltaText = delta.formattedDelta(for: settingsManager.settings.units)
 
-            let iobText = iobFormatter.string(from: (iobService.currentIOB ?? 0) as NSNumber) ?? ""
+            let iobText = (iobService.currentIOB ?? 0).formattedIOB()
             let cobText = cobFormatter.string(from: determinationObject.cob as NSNumber) ?? ""
 
             var glucoseDisplayText = displayEmojis ? glucoseIcon + " " : ""
@@ -307,9 +273,7 @@ final class BaseCalendarManager: CalendarManager, Injectable {
             previousDeterminationId = determinationId
 
         } catch {
-            debugPrint(
-                "\(DebuggingIdentifiers.failed) \(#file) \(#function) Failed to create calendar event: \(error)"
-            )
+            warning(.ui, "Creating calendar event failed", error: error)
         }
     }
 
@@ -332,7 +296,7 @@ final class BaseCalendarManager: CalendarManager, Injectable {
             do {
                 try eventStore.remove(event, span: .thisEvent)
             } catch {
-                warning(.service, "Cannot remove calendar events", error: error)
+                warning(.ui, "Removing calendar event failed", error: error)
             }
         }
     }

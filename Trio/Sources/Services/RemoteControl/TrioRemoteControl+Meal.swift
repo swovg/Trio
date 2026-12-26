@@ -1,6 +1,8 @@
 import Foundation
 
 extension TrioRemoteControl {
+    static let remoteMealNote = "📡"
+
     func handleMealCommand(_ payload: CommandPayload) async throws {
         guard payload.carbs != nil || payload.fat != nil || payload.protein != nil else {
             await logError("Command rejected: meal data is incomplete or invalid.", payload: payload)
@@ -35,45 +37,40 @@ extension TrioRemoteControl {
             return
         }
 
-        let payloadDate = Date(timeIntervalSince1970: payload.timestamp)
-        let taskContext = CoreDataStack.shared.newTaskContext()
-        let results = try await CoreDataStack.shared.fetchEntitiesAsync(
-            ofType: CarbEntryStored.self, onContext: taskContext, predicate: NSPredicate(
-                format: "date > %@",
-                payloadDate as NSDate
-            ), key: "date", ascending: false
-        )
+        if let bolusAmount = payload.bolusAmount, let rejection = bolusLimitRejection(bolusAmount: bolusAmount) {
+            await logError(rejection, payload: payload)
+            return
+        }
 
-        await taskContext.perform {
-            guard let recentCarbEntries = results as? [CarbEntryStored] else { return }
-            if !recentCarbEntries.isEmpty {
-                Task {
-                    await self.logError(
-                        "Command rejected: newer carb entries have been logged since the command was sent.",
-                        payload: payload
-                    )
-                    return
-                }
-            }
+        if let rejection = try await treatmentGuardRejection(
+            for: payload,
+            bolusAmount: payload.bolusAmount,
+            checkCarbs: true
+        ) {
+            await logError(rejection, payload: payload)
+            return
         }
 
         let actualDate = payload.scheduledTime.map { Date(timeIntervalSince1970: $0) }
 
         let mealEntry = CarbsEntry(
             id: UUID().uuidString, createdAt: Date(), actualDate: actualDate,
-            carbs: carbsDecimal ?? 0, fat: fatDecimal, protein: proteinDecimal,
-            note: "Remote meal command", enteredBy: CarbsEntry.local, isFPU: false,
+            carbs: carbsDecimal ?? 0, fat: fatDecimal ?? 0, protein: proteinDecimal ?? 0,
+            note: Self.remoteMealNote, enteredBy: CarbsEntry.local, isFPU: false,
             fpuID: fatDecimal ?? 0 > 0 || proteinDecimal ?? 0 > 0 ? UUID().uuidString : nil
         )
 
         try await carbsStorage.storeCarbs([mealEntry], areFetchedFromRemote: false)
 
-        if payload.bolusAmount == nil {
-            await logSuccess(
-                "Remote command processed successfully. \(payload.humanReadableDescription())",
-                payload: payload,
-                customNotificationMessage: "Meal logged"
-            )
+        if let bolusAmount = payload.bolusAmount {
+            await enactRemoteBolus(payload, bolusAmount: bolusAmount, carbsStored: true)
+            return
         }
+
+        await logSuccess(
+            "Remote command processed successfully. \(payload.humanReadableDescription())",
+            payload: payload,
+            customNotificationMessage: "Meal logged"
+        )
     }
 }

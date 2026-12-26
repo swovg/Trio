@@ -1,6 +1,8 @@
+import Combine
 import CoreData
 import Foundation
 import OSLog
+import UIKit
 
 class CoreDataStack: ObservableObject {
     static let shared = CoreDataStack()
@@ -9,10 +11,33 @@ class CoreDataStack: ObservableObject {
     private var notificationToken: NSObjectProtocol?
     private let inMemory: Bool
 
+    /// Debounces `NSPersistentStoreRemoteChange` bursts into a single history fetch + merge.
+    /// Lossless, since `fetchHistory(after: lastToken)` drains all accumulated transactions.
+    private let remoteChangeSubject = PassthroughSubject<Void, Never>()
+    private var remoteChangeCancellable: AnyCancellable?
+    private let historyQueue = DispatchQueue(label: "CoreDataStack.history", qos: .utility)
+
     let persistentContainer: NSPersistentContainer
 
     private let maxRetries = 3
     private let initializationCoordinator = CoreDataInitializationCoordinator()
+
+    /// Emits the set of changed object IDs from each batch of persistent history transactions.
+    /// Sourced from persistent history, so — unlike `NSManagedObjectContextDidSave` — it also
+    /// covers `NSBatchInsertRequest`/`NSBatchDeleteRequest` and cross-process changes. App-side
+    /// observers subscribe via `entityChangePublisher` and filter with `filteredByEntityName(_:)`.
+    private let entityChangeSubject = PassthroughSubject<Set<NSManagedObjectID>, Never>()
+    var entityChangePublisher: AnyPublisher<Set<NSManagedObjectID>, Never> {
+        entityChangeSubject.eraseToAnyPublisher()
+    }
+
+    /// Ignores updates of upload flags only.
+    private let contentChangeSubject = PassthroughSubject<Set<NSManagedObjectID>, Never>()
+    var contentChangePublisher: AnyPublisher<Set<NSManagedObjectID>, Never> {
+        contentChangeSubject.eraseToAnyPublisher()
+    }
+
+    private static let uploadFlags: Set<String> = ["isUploadedToNS", "isUploadedToHealth", "isUploadedToTidepool"]
 
     private init(inMemory: Bool = false) {
         self.inMemory = inMemory
@@ -103,8 +128,6 @@ class CoreDataStack: ObservableObject {
         /// - Tag: newBackgroundContext
         let taskContext = persistentContainer.newBackgroundContext()
 
-        /// ensure that the background contexts stay in sync with the main context
-        taskContext.automaticallyMergesChangesFromParent = true
         taskContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
         taskContext.undoManager = nil
         return taskContext
@@ -113,8 +136,28 @@ class CoreDataStack: ObservableObject {
     func fetchPersistentHistory() async {
         do {
             try await fetchPersistentHistoryTransactionsAndChanges()
+        } catch let error as NSError where error.code == NSPersistentHistoryTokenExpiredError {
+            warning(.storage, "Persistent history token expired, replaying available history")
+            await recoverFromExpiredHistoryToken()
         } catch {
-            debug(.coreData, "\(error)")
+            warning(.storage, "Fetching persistent history failed", error: error)
+        }
+    }
+
+    /// Recovers the change-merge pipeline after the persistent history token expires.
+    private func recoverFromExpiredHistoryToken() async {
+        lastToken = nil
+        do {
+            try await fetchPersistentHistoryTransactionsAndChanges()
+        } catch {
+            warning(.storage, "Replaying persistent history failed, jumping to current token", error: error)
+            let viewContext = persistentContainer.viewContext
+            let currentToken = persistentContainer.persistentStoreCoordinator
+                .currentPersistentHistoryToken(fromStores: nil)
+            lastToken = currentToken
+            await viewContext.perform {
+                viewContext.refreshAllObjects()
+            }
         }
     }
 
@@ -140,10 +183,28 @@ class CoreDataStack: ObservableObject {
         // Update view context with objectIDs from history change request
         /// - Tag: mergeChanges
         let viewContext = persistentContainer.viewContext
+        let changes = history.flatMap { $0.changes ?? [] }
+        let changedObjectIDs = Set(changes.map(\.changedObjectID))
+        let contentChangedObjectIDs = Set(
+            changes.filter { change in
+                guard change.changeType == .update, let updated = change.updatedProperties else { return true }
+                return !updated.allSatisfy { Self.uploadFlags.contains($0.name) }
+            }.map(\.changedObjectID)
+        )
+
         viewContext.perform {
             for transaction in history {
                 viewContext.mergeChanges(fromContextDidSave: transaction.objectIDNotification())
                 self.lastToken = transaction.token
+            }
+
+            // Notify app-side observers (services) about which objects changed. This history-sourced
+            // change feed replaces the hand-rolled changedObjectsOnManagedObjectContextDidSavePublisher.
+            if !changedObjectIDs.isEmpty {
+                self.entityChangeSubject.send(changedObjectIDs)
+            }
+            if !contentChangedObjectIDs.isEmpty {
+                self.contentChangeSubject.send(contentChangedObjectIDs)
             }
         }
     }
@@ -158,12 +219,9 @@ class CoreDataStack: ObservableObject {
             let deleteHistoryTokensRequest = NSPersistentHistoryChangeRequest.deleteHistory(before: date)
             do {
                 try taskContext.execute(deleteHistoryTokensRequest)
-                debug(.coreData, "\(DebuggingIdentifiers.succeeded) Successfully deleted persistent history from before \(date)")
+                debug(.storage, "Deleted persistent history before \(date)")
             } catch {
-                debug(
-                    .coreData,
-                    "\(DebuggingIdentifiers.failed) Failed to delete persistent history from before \(date): \(error)"
-                )
+                warning(.storage, "Deleting persistent history before \(date) failed", error: error)
             }
         }
     }
@@ -174,13 +232,20 @@ class CoreDataStack: ObservableObject {
             forName: .NSPersistentStoreRemoteChange,
             object: nil,
             queue: nil
-        ) { _ in
-            Task {
-                await self.fetchPersistentHistory()
-            }
+        ) { [weak self] _ in
+            // Just signal here; fetching happens in the debounced pipeline below. Notifications
+            // arrive on arbitrary threads, so serialize the sends via `historyQueue`.
+            guard let self else { return }
+            self.historyQueue.async { self.remoteChangeSubject.send() }
         }
 
-        debug(.coreData, "Set up persistent store change notifications")
+        remoteChangeCancellable = remoteChangeSubject
+            .debounce(for: .milliseconds(200), scheduler: historyQueue)
+            .sink { [weak self] in
+                Task { await self?.fetchPersistentHistory() }
+            }
+
+        debug(.storage, "Set up persistent store change notifications")
     }
 
     /// Loads the persistent stores asynchronously.
@@ -194,10 +259,10 @@ class CoreDataStack: ObservableObject {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             persistentContainer.loadPersistentStores { storeDescription, error in
                 if let error = error {
-                    warning(.coreData, "Failed to load persistent stores: \(error)")
+                    warning(.storage, "Loading persistent stores failed", error: error)
                     continuation.resume(throwing: error)
                 } else {
-                    debug(.coreData, "Successfully loaded persistent store: \(storeDescription.url?.absoluteString ?? "unknown")")
+                    debug(.storage, "Loaded persistent store \(storeDescription.url?.lastPathComponent ?? "unknown")")
                     continuation.resume(returning: ())
                 }
             }
@@ -239,26 +304,87 @@ class CoreDataStack: ObservableObject {
 
             setupPersistentStoreChangeNotifications()
 
-            debug(.coreData, "Core Data stack initialized successfully")
+            info(.storage, "Core Data stack initialized")
 
-        } catch {
-            debug(.coreData, "Failed to initialize Core Data stack: \(error)")
+        } catch let initError {
+            warning(.storage, "Core Data stack initialization failed", error: initError)
 
             // If we still have retries left, try again after a delay
             if retryCount < maxRetries {
-                debug(.coreData, "Retrying initialization (\(retryCount + 1)/\(maxRetries))")
+                debug(.storage, "Retrying Core Data initialization (\(retryCount + 1)/\(maxRetries))")
 
-                // Wait before retrying
-                try await Task.sleep(for: .seconds(1))
+                // Before the first unlock after a restart the store is unreadable, so wait for the unlock
+                if Self.isProtectedDataUnavailableError(initError) {
+                    await Self.waitForProtectedData()
+                } else {
+                    try await Task.sleep(for: .seconds(1))
+                }
 
                 // Retry the initialization
                 try await initializeStack(retryCount: retryCount + 1)
             } else {
                 // We've exhausted our retries
-                debug(.coreData, "Core Data initialization failed after \(maxRetries) attempts")
-                throw error
+                error(.storage, "Core Data initialization failed after \(maxRetries) attempts")
+                throw initError
             }
         }
+    }
+}
+
+// MARK: - Protected Data
+
+extension CoreDataStack {
+    /// After a restart, iOS can launch Trio in the background before the first unlock, when the store file
+    /// is unreadable and SQLite reports SQLITE_AUTH (23). `isProtectedDataAvailable` alone can't tell this
+    /// apart from an ordinary lock, during which the store stays readable.
+    static func isProtectedDataUnavailableError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if (nsError.userInfo[NSSQLiteErrorDomain] as? Int) == 23 {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isProtectedDataUnavailableError(underlying)
+        }
+        return false
+    }
+
+    /// Waits until protected data is available, i.e. the device has been unlocked.
+    @MainActor static func waitForProtectedData(
+        isAvailable: @MainActor() -> Bool = { UIApplication.shared.isProtectedDataAvailable },
+        notificationCenter: Foundation.NotificationCenter = .default
+    ) async {
+        guard !isAvailable() else { return }
+        info(.storage, "Waiting for the first unlock before opening the Core Data store")
+
+        final class Waiter {
+            var observer: NSObjectProtocol?
+            var continuation: CheckedContinuation<Void, Never>?
+        }
+        let waiter = Waiter()
+
+        await withCheckedContinuation { continuation in
+            waiter.continuation = continuation
+            let finish = {
+                guard let continuation = waiter.continuation else { return }
+                waiter.continuation = nil
+                if let observer = waiter.observer {
+                    notificationCenter.removeObserver(observer)
+                }
+                continuation.resume()
+            }
+            waiter.observer = notificationCenter.addObserver(
+                forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                MainActor.assumeIsolated { finish() }
+            }
+            // An unlock between the first check and adding the observer would otherwise be missed
+            if isAvailable() {
+                finish()
+            }
+        }
+        info(.storage, "Device unlocked, opening the Core Data store")
     }
 }
 
@@ -269,7 +395,6 @@ extension CoreDataStack {
     ///  - Tag: synchronousDelete
     func deleteObject(identifiedBy objectID: NSManagedObjectID) async {
         let viewContext = persistentContainer.viewContext
-        debug(.coreData, "Start deleting data from the store ...\(DebuggingIdentifiers.inProgress)")
 
         await viewContext.perform {
             do {
@@ -278,9 +403,9 @@ extension CoreDataStack {
 
                 guard viewContext.hasChanges else { return }
                 try viewContext.save()
-                debug(.coreData, "Successfully deleted data. \(DebuggingIdentifiers.succeeded)")
+                debug(.storage, "Deleted object")
             } catch {
-                debug(.coreData, "Failed to delete data: \(error)")
+                warning(.storage, "Deleting object failed", error: error)
             }
         }
     }
@@ -300,23 +425,25 @@ extension CoreDataStack {
         taskContext.transactionAuthor = "batchDelete"
 
         // Get the number of days we want to keep the data
-        let targetDate = Calendar.current.date(byAdding: .day, value: -days, to: Date())!
-
-        // Fetch all the objects that are older than the specified days
-        let fetchRequest = NSFetchRequest<NSManagedObjectID>(entityName: String(describing: objectType))
-
-        // Construct the predicate
-        var predicates: [NSPredicate] = [NSPredicate(format: "%K < %@", dateKey, targetDate as NSDate)]
-        if let isPresetKey = isPresetKey {
-            predicates.append(NSPredicate(format: "%K == NO", isPresetKey))
+        guard let targetDate = Calendar.current.date(byAdding: .day, value: -days, to: Date()) else {
+            throw CoreDataError.validationError(function: callingFunction, file: callingClass)
         }
-        fetchRequest.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
-        fetchRequest.resultType = .managedObjectIDResultType
 
         do {
             // Execute the Fetch Request
             let objectIDs = try await taskContext.perform {
-                try taskContext.fetch(fetchRequest)
+                // Fetch all the objects that are older than the specified days
+                let fetchRequest = NSFetchRequest<NSManagedObjectID>(entityName: String(describing: objectType))
+
+                // Construct the predicate
+                var predicates: [NSPredicate] = [NSPredicate(format: "%K < %@", dateKey, targetDate as NSDate)]
+                if let isPresetKey = isPresetKey {
+                    predicates.append(NSPredicate(format: "%K == NO", isPresetKey))
+                }
+                fetchRequest.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
+                fetchRequest.resultType = .managedObjectIDResultType
+
+                return try taskContext.fetch(fetchRequest)
             }
 
             // Guard check if there are NSManagedObjects older than the specified days
@@ -332,14 +459,13 @@ extension CoreDataStack {
                       let batchDeleteResult = fetchResult as? NSBatchDeleteResult,
                       let success = batchDeleteResult.result as? Bool, success
                 else {
-                    debug(.coreData, "Failed to execute batch delete request \(DebuggingIdentifiers.failed)")
                     throw CoreDataError.batchDeleteError(function: callingFunction, file: callingClass)
                 }
             }
 
-            debug(.coreData, "Successfully deleted data older than \(days) days. \(DebuggingIdentifiers.succeeded)")
+            debug(.storage, "Deleted \(objectType) older than \(days) days")
         } catch {
-            debug(.coreData, "Failed to fetch or delete data: \(error) \(DebuggingIdentifiers.failed)")
+            warning(.storage, "Deleting \(objectType) older than \(days) days failed", error: error)
             throw CoreDataError.unexpectedError(error: error, function: callingFunction, file: callingClass)
         }
     }
@@ -358,16 +484,18 @@ extension CoreDataStack {
         taskContext.transactionAuthor = "batchDelete"
 
         // Get the target date
-        let targetDate = Calendar.current.date(byAdding: .day, value: -days, to: Date())!
-
-        // Fetch Parent objects older than the target date
-        let fetchParentRequest = NSFetchRequest<NSManagedObjectID>(entityName: String(describing: parentType))
-        fetchParentRequest.predicate = NSPredicate(format: "%K < %@", dateKey, targetDate as NSDate)
-        fetchParentRequest.resultType = .managedObjectIDResultType
+        guard let targetDate = Calendar.current.date(byAdding: .day, value: -days, to: Date()) else {
+            throw CoreDataError.validationError(function: callingFunction, file: callingClass)
+        }
 
         do {
             let parentObjectIDs = try await taskContext.perform {
-                try taskContext.fetch(fetchParentRequest)
+                // Fetch Parent objects older than the target date
+                let fetchParentRequest = NSFetchRequest<NSManagedObjectID>(entityName: String(describing: parentType))
+                fetchParentRequest.predicate = NSPredicate(format: "%K < %@", dateKey, targetDate as NSDate)
+                fetchParentRequest.resultType = .managedObjectIDResultType
+
+                return try taskContext.fetch(fetchParentRequest)
             }
 
             guard !parentObjectIDs.isEmpty else {
@@ -375,13 +503,13 @@ extension CoreDataStack {
                 return
             }
 
-            // Fetch Child objects related to the fetched Parent objects
-            let fetchChildRequest = NSFetchRequest<NSManagedObjectID>(entityName: String(describing: childType))
-            fetchChildRequest.predicate = NSPredicate(format: "ANY %K IN %@", relationshipKey, parentObjectIDs)
-            fetchChildRequest.resultType = .managedObjectIDResultType
-
             let childObjectIDs = try await taskContext.perform {
-                try taskContext.fetch(fetchChildRequest)
+                // Fetch Child objects related to the fetched Parent objects
+                let fetchChildRequest = NSFetchRequest<NSManagedObjectID>(entityName: String(describing: childType))
+                fetchChildRequest.predicate = NSPredicate(format: "ANY %K IN %@", relationshipKey, parentObjectIDs)
+                fetchChildRequest.resultType = .managedObjectIDResultType
+
+                return try taskContext.fetch(fetchChildRequest)
             }
 
             guard !childObjectIDs.isEmpty else {
@@ -396,17 +524,13 @@ extension CoreDataStack {
                       let batchDeleteResult = fetchResult as? NSBatchDeleteResult,
                       let success = batchDeleteResult.result as? Bool, success
                 else {
-                    debug(.coreData, "Failed to execute batch delete request \(DebuggingIdentifiers.failed)")
                     throw CoreDataError.batchDeleteError(function: callingFunction, file: callingClass)
                 }
             }
 
-            debug(
-                .coreData,
-                "Successfully deleted \(childType) data related to \(parentType) objects older than \(days) days. \(DebuggingIdentifiers.succeeded)"
-            )
+            debug(.storage, "Deleted \(childType) of \(parentType) older than \(days) days")
         } catch {
-            debug(.coreData, "Failed to fetch or delete data: \(error) \(DebuggingIdentifiers.failed)")
+            warning(.storage, "Deleting \(childType) of \(parentType) older than \(days) days failed", error: error)
             throw CoreDataError.unexpectedError(error: error, function: callingFunction, file: callingClass)
         }
     }
@@ -445,9 +569,6 @@ extension CoreDataStack {
             request.resultType = .managedObjectResultType
         }
 
-        context.name = "fetchContext"
-        context.transactionAuthor = "fetchEntities"
-
         /// we need to ensure that the fetch immediately returns a value as long as the whole app does not use the async await pattern, otherwise we could perform this asynchronously with backgroundContext.perform and not block the thread
         return try context.performAndWait {
             do {
@@ -456,7 +577,7 @@ extension CoreDataStack {
                 } else {
                     return try context.fetch(request) as? [T] ?? []
                 }
-            } catch let error as NSError {
+            } catch {
                 throw CoreDataError.fetchError(
                     function: callingFunction,
                     file: callingClass
@@ -498,9 +619,6 @@ extension CoreDataStack {
         if let prefetchKeyPaths = relationshipKeyPathsForPrefetching {
             request.relationshipKeyPathsForPrefetching = prefetchKeyPaths
         }
-
-        context.name = "fetchContext"
-        context.transactionAuthor = "fetchEntities"
 
         return try await context.perform {
             do {
@@ -556,8 +674,8 @@ extension CoreDataStack {
 
         do {
             try context.save()
-        } catch {
-            debug(.coreData, "Error saving context \(DebuggingIdentifiers.failed): \(error)")
+        } catch let saveError {
+            error(.storage, "Saving view context failed", error: saveError)
         }
     }
 }
@@ -573,15 +691,9 @@ extension NSManagedObjectContext {
         do {
             guard onContext.hasChanges else { return }
             try onContext.save()
-            debug(
-                .coreData,
-                "Saving to Core Data successful in \(callingFunction) in \(callingClass): \(DebuggingIdentifiers.succeeded)"
-            )
+            debug(.storage, "Saved context in \(callingClass) \(callingFunction)")
         } catch let error as NSError {
-            debug(
-                .coreData,
-                "Saving to Core Data failed in \(callingFunction) in \(callingClass): \(DebuggingIdentifiers.failed) with error \(error), \(error.userInfo)"
-            )
+            warning(.storage, "Saving context in \(callingClass) \(callingFunction) failed", error: error)
             throw error
         }
     }

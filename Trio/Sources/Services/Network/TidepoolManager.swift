@@ -13,6 +13,7 @@ protocol TidepoolManager {
     func addTidepoolService(service: Service)
     func getTidepoolServiceUI() -> ServiceUI?
     func getTidepoolPluginHost() -> PluginHost?
+    var tidepoolLoginRequired: CurrentValueSubject<Bool, Never> { get }
     func uploadCarbs() async
     func deleteCarbs(withSyncId id: UUID, carbs: Decimal, at: Date, enteredBy: String)
     func uploadInsulin() async
@@ -31,11 +32,25 @@ final class BaseTidepoolManager: TidepoolManager, Injectable {
     @Injected() private var pumpHistoryStorage: PumpHistoryStorage!
     @Injected() private var apsManager: APSManager!
     @Injected() private var settingsManager: SettingsManager!
+    @Injected() private var notificationCenter: NotificationCenter!
+    @Injected() private var trioAlertManager: TrioAlertManager!
+
+    /// Raised by `TidepoolService` when its login session is cleared
+    static let authenticationAlertIdentifier = LoopKit.Alert.Identifier(
+        managerIdentifier: TidepoolService.serviceIdentifier,
+        alertIdentifier: "authentication-needed"
+    )
 
     // Lazy access to avoid circular dependency (TidepoolManager ↔ FetchGlucoseManager)
     private var resolver: Resolver?
 
     private let processQueue = DispatchQueue(label: "BaseNetworkManager.processQueue")
+
+    /// Serializes uploads so only one request is in flight at a time — concurrent uploads can each
+    /// trigger a session refresh that reuses the single-use refresh token, corrupting the session —
+    /// and coalesces request bursts per pipeline. The `performXxxUpload` bodies run inside the
+    /// serializer and fetch their pending data at run time, which is what makes coalescing safe.
+    private let uploadSerializer = TidepoolUploadSerializer()
 
     /// Pending debounce work item for settings upload; cancelled and rescheduled
     /// each time an observer fires, so rapid changes coalesce into one upload.
@@ -47,11 +62,12 @@ final class BaseTidepoolManager: TidepoolManager, Injectable {
 
     /// Last-seen therapy-relevant TrioSettings values.
     /// Used to filter `settingsDidChange` so UI-only changes don't trigger uploads.
-    private var lastClosedLoop: Bool?
+    private var lastDosingMode: DosingMode?
     private var lastUnits: GlucoseUnits?
     private var tidepoolService: RemoteDataService? {
         didSet {
             if let tidepoolService = tidepoolService {
+                tidepoolService.remoteDataServiceDelegate = self
                 rawTidepoolManager = tidepoolService.rawValue
             } else {
                 rawTidepoolManager = nil
@@ -59,46 +75,144 @@ final class BaseTidepoolManager: TidepoolManager, Injectable {
         }
     }
 
-    private var backgroundContext = CoreDataStack.shared.newTaskContext()
+    let viewContext = CoreDataStack.shared.persistentContainer.viewContext
 
-    // Queue for handling Core Data change notifications
-    private let queue = DispatchQueue(label: "BaseTidepoolManager.queue", qos: .background)
-    private var coreDataPublisher: AnyPublisher<Set<NSManagedObjectID>, Never>?
     private var subscriptions = Set<AnyCancellable>()
+    private var sessionSubscription: AnyCancellable?
+    let tidepoolLoginRequired = CurrentValueSubject<Bool, Never>(false)
+
+    // MARK: - Upload triggers
+
+    //
+    // Each upload pipeline is driven by an NSFetchedResultsController whose predicate is the
+    // "not yet uploaded to Tidepool" set. The controller fires whenever un-uploaded items appear
+    // (or drop out after a successful upload), which we use to (re-)trigger the matching upload.
+    // Bound to the viewContext, it also picks up batch-inserted glucose via the persistent history
+    // merge in CoreDataStack — replacing the previous changedObjects publisher plus the separate
+    // glucoseStorage.updatePublisher fallback.
+
+    let glucoseUploadControllerDelegate = FetchedResultsControllerDelegate()
+    private lazy var glucoseUploadController: NSFetchedResultsController<GlucoseStored> = {
+        let request = NSFetchRequest<GlucoseStored>(entityName: "GlucoseStored")
+        request.sortDescriptors = [NSSortDescriptor(keyPath: \GlucoseStored.date, ascending: true)]
+        request.predicate = NSPredicate.glucoseNotYetUploadedToTidepool
+        request.fetchBatchSize = 50
+        let controller = NSFetchedResultsController(
+            fetchRequest: request,
+            managedObjectContext: viewContext,
+            sectionNameKeyPath: nil,
+            cacheName: nil
+        )
+        controller.delegate = glucoseUploadControllerDelegate
+        return controller
+    }()
+
+    let carbsUploadControllerDelegate = FetchedResultsControllerDelegate()
+    private lazy var carbsUploadController: NSFetchedResultsController<CarbEntryStored> = {
+        let request = NSFetchRequest<CarbEntryStored>(entityName: "CarbEntryStored")
+        request.sortDescriptors = [NSSortDescriptor(keyPath: \CarbEntryStored.date, ascending: true)]
+        request.predicate = NSPredicate.carbsNotYetUploadedToTidepool
+        request.fetchBatchSize = 50
+        let controller = NSFetchedResultsController(
+            fetchRequest: request,
+            managedObjectContext: viewContext,
+            sectionNameKeyPath: nil,
+            cacheName: nil
+        )
+        controller.delegate = carbsUploadControllerDelegate
+        return controller
+    }()
+
+    let insulinUploadControllerDelegate = FetchedResultsControllerDelegate()
+    private lazy var insulinUploadController: NSFetchedResultsController<PumpEventStored> = {
+        let request = NSFetchRequest<PumpEventStored>(entityName: "PumpEventStored")
+        request.sortDescriptors = [NSSortDescriptor(keyPath: \PumpEventStored.timestamp, ascending: true)]
+        request.predicate = NSPredicate.pumpEventsNotYetUploadedToTidepool
+        request.fetchBatchSize = 50
+        let controller = NSFetchedResultsController(
+            fetchRequest: request,
+            managedObjectContext: viewContext,
+            sectionNameKeyPath: nil,
+            cacheName: nil
+        )
+        controller.delegate = insulinUploadControllerDelegate
+        return controller
+    }()
 
     @PersistedProperty(key: "TidepoolState") var rawTidepoolManager: Service.RawValue?
+    @PersistedProperty(key: "TidepoolLoginRequired") var persistedLoginRequired: Bool?
 
     init(resolver: Resolver) {
         self.resolver = resolver
         injectServices(resolver)
         loadTidepoolManager()
 
-        coreDataPublisher =
-            changedObjectsOnManagedObjectContextDidSavePublisher()
-                .receive(on: queue)
-                .share()
-                .eraseToAnyPublisher()
+        registerUploadControllers()
 
-        glucoseStorage.updatePublisher
-            .receive(on: DispatchQueue.global(qos: .background))
+        // Enqueues stall while the pipeline is backlogged, so foregrounding is the reliable
+        // recovery point for a wedged upload chain.
+        notificationCenter
+            .publisher(for: UIApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in
                 guard let self = self else { return }
-                Task {
-                    await self.uploadGlucose()
-                }
+                Task(priority: .utility) { await self.uploadSerializer.recoverIfWedged() }
             }
             .store(in: &subscriptions)
+    }
 
-        registerHandlers()
+    private func registerUploadControllers() {
+        glucoseUploadControllerDelegate.onContentChange = { [weak self] in
+            Task { await self?.uploadGlucose() }
+        }
+        carbsUploadControllerDelegate.onContentChange = { [weak self] in
+            Task { await self?.uploadCarbs() }
+        }
+        insulinUploadControllerDelegate.onContentChange = { [weak self] in
+            Task { await self?.uploadInsulin() }
+        }
+
+        // performFetch must run on the viewContext's queue (main).
+        Task { @MainActor in
+            do {
+                try self.glucoseUploadController.performFetch()
+                try self.carbsUploadController.performFetch()
+                try self.insulinUploadController.performFetch()
+            } catch {
+                warning(.tidepool, "Failed to set up Tidepool upload controllers", error: error)
+            }
+        }
+
+        broadcaster.register(SettingsObserver.self, observer: self)
+        broadcaster.register(PreferencesObserver.self, observer: self)
+    }
+
+    /// Persisted because `TidepoolService` can't be restored without a session, so the flag must outlive a relaunch
+    private func setLoginRequired(_ required: Bool) {
+        persistedLoginRequired = required ? true : nil
+        tidepoolLoginRequired.send(required)
     }
 
     /// Loads the Tidepool service from saved state
     fileprivate func loadTidepoolManager() {
+        tidepoolLoginRequired.send(persistedLoginRequired ?? false)
         if let rawTidepoolManager = rawTidepoolManager {
             tidepoolService = tidepoolServiceFromRaw(rawTidepoolManager)
             tidepoolService?.serviceDelegate = self
             tidepoolService?.stateDelegate = self
+            observeTidepoolSession()
         }
+    }
+
+    /// Tracks whether the Tidepool service lost its login; retracts the re-login alert once it is back
+    private func observeTidepoolSession() {
+        sessionSubscription = (tidepoolService as? TidepoolService)?.$session
+            .sink { [weak self] session in
+                guard let self else { return }
+                self.setLoginRequired(session == nil)
+                if session != nil {
+                    self.trioAlertManager.retractAlert(identifier: Self.authenticationAlertIdentifier)
+                }
+            }
     }
 
     /// Returns the Tidepool service UI if available
@@ -114,6 +228,9 @@ final class BaseTidepoolManager: TidepoolManager, Injectable {
     /// Adds a Tidepool service
     func addTidepoolService(service: Service) {
         tidepoolService = service as? RemoteDataService
+        tidepoolService?.serviceDelegate = self
+        tidepoolService?.stateDelegate = self
+        observeTidepoolSession()
     }
 
     /// Loads the Tidepool service from raw stored data
@@ -128,38 +245,6 @@ final class BaseTidepoolManager: TidepoolManager, Injectable {
         return nil
     }
 
-    /// Registers handlers for Core Data changes
-    private func registerHandlers() {
-        coreDataPublisher?.filteredByEntityName("PumpEventStored").sink { [weak self] _ in
-            guard let self = self else { return }
-            Task { [weak self] in
-                guard let self = self else { return }
-                await self.uploadInsulin()
-            }
-        }.store(in: &subscriptions)
-
-        coreDataPublisher?.filteredByEntityName("CarbEntryStored").sink { [weak self] _ in
-            guard let self = self else { return }
-            Task { [weak self] in
-                guard let self = self else { return }
-                await self.uploadCarbs()
-            }
-        }.store(in: &subscriptions)
-
-        // This works only for manual Glucose
-        coreDataPublisher?.filteredByEntityName("GlucoseStored").sink { [weak self] _ in
-            guard let self = self else { return }
-            Task { [weak self] in
-                guard let self = self else { return }
-                await self.uploadGlucose()
-            }
-        }.store(in: &subscriptions)
-
-        // Register for settings that aren't saved from a single editor screen
-        broadcaster.register(SettingsObserver.self, observer: self)
-        broadcaster.register(PreferencesObserver.self, observer: self)
-    }
-
     func sourceInfo() -> [String: Any]? {
         nil
     }
@@ -172,6 +257,24 @@ final class BaseTidepoolManager: TidepoolManager, Injectable {
             await uploadGlucose()
             await uploadSettings()
         }
+    }
+}
+
+extension BaseTidepoolManager: RemoteDataServiceDelegate {
+    /// Device logs are not uploaded.
+    func fetchDeviceLogs(startDate _: Date, endDate _: Date) async throws -> [StoredDeviceLogEntry] {
+        []
+    }
+
+    /// Empty on purpose: a non-empty history makes `DoseEntry.annotated(with:)` hit a `preconditionFailure`
+    /// for temp basals with unit `.units`, which is how Trio builds them.
+    func getBasalHistory(startDate _: Date, endDate _: Date) async throws -> [AbsoluteScheduleValue<Double>] {
+        []
+    }
+
+    func automationHistory(from start: Date, to end: Date) async throws -> [AbsoluteScheduleValue<Bool>] {
+        let isAutomated = settingsManager.settings.dosingMode == .closed
+        return [AbsoluteScheduleValue(startDate: start, endDate: end, value: isAutomated)]
     }
 }
 
@@ -192,9 +295,13 @@ extension BaseTidepoolManager: ServiceDelegate {
         return semanticVersion
     }
 
-    func issueAlert(_: LoopKit.Alert) {}
+    func issueAlert(_ alert: LoopKit.Alert) {
+        trioAlertManager.issueAlert(alert)
+    }
 
-    func retractAlert(identifier _: LoopKit.Alert.Identifier) {}
+    func retractAlert(identifier: LoopKit.Alert.Identifier) {
+        trioAlertManager.retractAlert(identifier: identifier)
+    }
 
     func enactRemoteOverride(name _: String, durationTime _: TimeInterval?, remoteAddress _: String) async throws {}
 
@@ -207,62 +314,69 @@ extension BaseTidepoolManager: ServiceDelegate {
         startDate _: Date?
     ) async throws {}
 
-    func deliverRemoteBolus(amountInUnits _: Double) async throws {}
+    func deliverRemoteBolus(amountInUnits _: Double, decisionId _: UUID?) async throws {}
 }
 
 /// Carb Upload and Deletion Functionality
 extension BaseTidepoolManager {
     func uploadCarbs() async {
-        do {
-            try uploadCarbs(await carbsStorage.getCarbsNotYetUploadedToTidepool())
-        } catch {
-            debug(.service, "\(DebuggingIdentifiers.failed) Failed to upload carbs with error: \(error)")
+        guard tidepoolService != nil else { return }
+        await uploadSerializer.enqueue(.carbs) { [weak self] generation in
+            await self?.performCarbsUpload(generation: generation)
         }
     }
 
-    func uploadCarbs(_ carbs: [CarbsEntry]) {
-        guard !carbs.isEmpty, let tidepoolService = self.tidepoolService else { return }
+    /// Runs inside the serializer; fetches pending carbs at run time so coalesced requests lose nothing.
+    private func performCarbsUpload(generation: Int) async {
+        guard let tidepoolService = self.tidepoolService else { return }
 
-        processQueue.async {
-            carbs.chunks(ofCount: tidepoolService.carbDataLimit ?? 100).forEach { chunk in
+        let carbs: [CarbsEntry]
+        do {
+            carbs = try await carbsStorage.getCarbsNotYetUploadedToTidepool()
+        } catch {
+            warning(.tidepool, "Failed to load pending carbs for Tidepool upload", error: error)
+            return
+        }
+        guard !carbs.isEmpty else { return }
 
-                let syncCarb: [SyncCarbObject] = Array(chunk).map {
-                    $0.convertSyncCarb()
-                }
-                tidepoolService.uploadCarbData(created: syncCarb, updated: [], deleted: []) { result in
-                    switch result {
-                    case let .failure(error):
-                        debug(.nightscout, "Error synchronizing carbs data with Tidepool: \(String(describing: error))")
-                    case .success:
-                        debug(.nightscout, "Success synchronizing carbs data. Upload to Tidepool complete.")
-                        // After successful upload, update the isUploadedToTidepool flag in Core Data
-                        Task {
-                            await self.updateCarbsAsUploaded(carbs)
-                        }
-                    }
-                }
+        for chunk in carbs.chunks(ofCount: tidepoolService.carbDataLimit ?? 100) {
+            guard await uploadSerializer.isCurrent(generation) else { return }
+
+            let syncCarb: [SyncCarbObject] = Array(chunk).map { $0.convertSyncCarb() }
+
+            let result = await TidepoolUploadSerializer.awaitUpload("carbs") {
+                try await tidepoolService.uploadCarbData(created: syncCarb, updated: [], deleted: [])
+            }
+
+            switch result {
+            case .success:
+                info(.tidepool, "Uploaded \(chunk.count) carb entries to Tidepool")
+                // After successful upload, update the isUploadedToTidepool flag in Core Data
+                await updateCarbsAsUploaded(Array(chunk))
+            case let .failure(error):
+                warning(.tidepool, "Tidepool upload of \(chunk.count) carb entries failed", error: error)
             }
         }
     }
 
     private func updateCarbsAsUploaded(_ carbs: [CarbsEntry]) async {
-        await backgroundContext.perform {
+        let context = CoreDataStack.shared.newTaskContext()
+        context.name = "updateCarbsAsUploaded"
+        await context.perform {
             let ids = carbs.map(\.id) as NSArray
             let fetchRequest: NSFetchRequest<CarbEntryStored> = CarbEntryStored.fetchRequest()
             fetchRequest.predicate = NSPredicate(format: "id IN %@", ids)
 
             do {
-                let results = try self.backgroundContext.fetch(fetchRequest)
+                let results = try context.fetch(fetchRequest)
                 for result in results {
                     result.isUploadedToTidepool = true
                 }
 
-                guard self.backgroundContext.hasChanges else { return }
-                try self.backgroundContext.save()
+                guard context.hasChanges else { return }
+                try context.save()
             } catch let error as NSError {
-                debugPrint(
-                    "\(DebuggingIdentifiers.failed) \(#file) \(#function) Failed to update isUploadedToTidepool: \(error.userInfo)"
-                )
+                warning(.storage, "Failed to mark carb entries as uploaded to Tidepool", error: error)
             }
         }
     }
@@ -270,31 +384,34 @@ extension BaseTidepoolManager {
     func deleteCarbs(withSyncId id: UUID, carbs: Decimal, at: Date, enteredBy: String) {
         guard let tidepoolService = self.tidepoolService else { return }
 
-        processQueue.async {
-            let syncCarb: [SyncCarbObject] = [SyncCarbObject(
-                absorptionTime: nil,
-                createdByCurrentApp: true,
-                foodType: nil,
-                grams: Double(carbs),
-                startDate: at,
-                uuid: id,
-                provenanceIdentifier: enteredBy,
-                syncIdentifier: id.uuidString,
-                syncVersion: nil,
-                userCreatedDate: nil,
-                userUpdatedDate: nil,
-                userDeletedDate: nil,
-                operation: LoopKit.Operation.delete,
-                addedDate: nil,
-                supercededDate: nil
-            )]
+        let syncCarb: [SyncCarbObject] = [SyncCarbObject(
+            absorptionTime: nil,
+            createdByCurrentApp: true,
+            foodType: nil,
+            grams: Double(carbs),
+            startDate: at,
+            uuid: id,
+            provenanceIdentifier: enteredBy,
+            syncIdentifier: id.uuidString,
+            syncVersion: nil,
+            userCreatedDate: nil,
+            userUpdatedDate: nil,
+            userDeletedDate: nil,
+            operation: LoopKit.Operation.delete,
+            addedDate: nil,
+            supercededDate: nil
+        )]
 
-            tidepoolService.uploadCarbData(created: [], updated: [], deleted: syncCarb) { result in
+        Task { [weak self] in
+            await self?.uploadSerializer.enqueue(.carbsDelete) { _ in
+                let result = await TidepoolUploadSerializer.awaitUpload("carbs-delete") {
+                    try await tidepoolService.uploadCarbData(created: [], updated: [], deleted: syncCarb)
+                }
                 switch result {
-                case let .failure(error):
-                    debug(.nightscout, "Error synchronizing carbs data with Tidepool: \(String(describing: error))")
                 case .success:
-                    debug(.nightscout, "Success synchronizing carbs data. Upload to Tidepool complete.")
+                    debug(.tidepool, "Carb entry deletion synced to Tidepool")
+                case let .failure(error):
+                    warning(.tidepool, "Tidepool carb entry deletion failed", error: error)
                 }
             }
         }
@@ -304,22 +421,33 @@ extension BaseTidepoolManager {
 /// Insulin Upload and Deletion Functionality
 extension BaseTidepoolManager {
     func uploadInsulin() async {
-        do {
-            let events = try await pumpHistoryStorage.getPumpHistoryNotYetUploadedToTidepool()
-            await uploadDose(events)
-        } catch {
-            debug(.service, "Error fetching pump history: \(error)")
+        guard tidepoolService != nil else { return }
+        await uploadSerializer.enqueue(.dose) { [weak self] generation in
+            await self?.performDoseUpload(generation: generation)
         }
     }
 
-    func uploadDose(_ events: [PumpHistoryEvent]) async {
-        guard !events.isEmpty, let tidepoolService = self.tidepoolService else { return }
+    /// Runs inside the serializer; fetches pump events and builds payloads at run time so
+    /// coalesced requests lose nothing.
+    private func performDoseUpload(generation: Int) async {
+        guard let tidepoolService = self.tidepoolService else { return }
+
+        let events: [PumpHistoryEvent]
+        do {
+            events = try await pumpHistoryStorage.getPumpHistoryNotYetUploadedToTidepool()
+        } catch {
+            warning(.tidepool, "Failed to load pending pump history for Tidepool upload", error: error)
+            return
+        }
+        guard !events.isEmpty else { return }
 
         do {
+            let context = CoreDataStack.shared.newTaskContext()
+            context.name = "uploadDose"
             // Fetch all temp basal entries from Core Data for the last 24 hours
             let results = try await CoreDataStack.shared.fetchEntitiesAsync(
                 ofType: PumpEventStored.self,
-                onContext: backgroundContext,
+                onContext: context,
                 predicate: NSCompoundPredicate(andPredicateWithSubpredicates: [
                     NSPredicate.pumpHistoryLast24h,
                     NSPredicate(format: "tempBasal != nil")
@@ -329,126 +457,128 @@ extension BaseTidepoolManager {
                 batchSize: 50
             )
 
-            // Ensure that the processing happens within the background context for thread safety
-            try await backgroundContext.perform {
-                guard let existingTempBasalEntries = results as? [PumpEventStored] else {
-                    throw CoreDataError.fetchError(function: #function, file: #file)
-                }
+            // Build the upload payloads in the task context, then upload off the queue.
+            let (insulinDoseEvents, pumpEvents): ([DoseEntry], [PersistedPumpEvent]) = try await context
+                .perform {
+                    guard let existingTempBasalEntries = results as? [PumpEventStored] else {
+                        throw CoreDataError.fetchError(function: #function, file: #file)
+                    }
 
-                let insulinDoseEvents: [DoseEntry] = events.reduce([]) { result, event in
-                    var result = result
-                    switch event.type {
-                    case .tempBasal:
-                        result
-                            .append(
-                                contentsOf: self
-                                    .processTempBasalEvent(event, existingTempBasalEntries: existingTempBasalEntries)
+                    let insulinDoseEvents: [DoseEntry] = events.reduce([]) { result, event in
+                        var result = result
+                        switch event.type {
+                        case .tempBasal:
+                            result
+                                .append(
+                                    contentsOf: self
+                                        .processTempBasalEvent(event, existingTempBasalEntries: existingTempBasalEntries)
+                                )
+                        case .bolus:
+                            guard let amount = event.amount else { return result }
+                            // an interrupted bolus programmed more than it delivered
+                            let programmed = event.programmedAmount ?? amount
+                            let bolusDoseEntry = DoseEntry(
+                                type: .bolus,
+                                startDate: event.timestamp,
+                                endDate: event.timestamp,
+                                value: Double(programmed),
+                                unit: .units,
+                                decisionId: nil,
+                                deliveredUnits: Double(amount),
+                                syncIdentifier: event.id,
+                                scheduledBasalRate: nil,
+                                insulinType: self.insulinType(for: event),
+                                automatic: event.isSMB ?? true,
+                                manuallyEntered: event.isExternal ?? false
                             )
-                    case .bolus:
-                        guard let amount = event.amount else { return result }
-                        let bolusDoseEntry = DoseEntry(
-                            type: .bolus,
-                            startDate: event.timestamp,
-                            endDate: event.timestamp,
-                            value: Double(amount),
-                            unit: .units,
-                            deliveredUnits: nil,
-                            syncIdentifier: event.id,
-                            scheduledBasalRate: nil,
-                            insulinType: self.apsManager.pumpManager?.status.insulinType ?? nil,
-                            automatic: event.isSMB ?? true,
-                            manuallyEntered: event.isExternal ?? false
-                        )
-                        result.append(bolusDoseEntry)
-                    default:
-                        break
-                    }
-                    return result
-                }
-
-                debug(.service, "TIDEPOOL DOSE ENTRIES: \(insulinDoseEvents)")
-
-                let pumpEvents: [PersistedPumpEvent] = events.compactMap { event -> PersistedPumpEvent? in
-                    if let pumpEventType = event.type.mapEventTypeToPumpEventType() {
-                        let dose: DoseEntry? = switch pumpEventType {
-                        case .suspend:
-                            DoseEntry(suspendDate: event.timestamp, automatic: true)
-                        case .resume:
-                            DoseEntry(resumeDate: event.timestamp, automatic: true)
+                            result.append(bolusDoseEntry)
                         default:
-                            nil
+                            break
                         }
-
-                        return PersistedPumpEvent(
-                            date: event.timestamp,
-                            persistedDate: event.timestamp,
-                            dose: dose,
-                            isUploaded: true,
-                            objectIDURL: URL(string: "x-coredata:///PumpEvent/\(event.id)")!,
-                            raw: event.id.data(using: .utf8),
-                            title: event.note,
-                            type: pumpEventType
-                        )
-                    } else {
-                        return nil
+                        return result
                     }
+
+                    debug(.tidepool, "Uploading \(insulinDoseEvents.count) dose entries to Tidepool")
+
+                    let pumpEvents: [PersistedPumpEvent] = events.compactMap { event -> PersistedPumpEvent? in
+                        if let pumpEventType = event.type.mapEventTypeToPumpEventType() {
+                            let dose: DoseEntry? = switch pumpEventType {
+                            case .suspend:
+                                DoseEntry(suspendDate: event.timestamp, automatic: true)
+                            case .resume:
+                                DoseEntry(resumeDate: event.timestamp, automatic: true)
+                            default:
+                                nil
+                            }
+
+                            return PersistedPumpEvent(
+                                date: event.timestamp,
+                                persistedDate: event.timestamp,
+                                dose: dose,
+                                isUploaded: true,
+                                objectIDURL: URL(string: "x-coredata:///PumpEvent/\(event.id)")!,
+                                raw: event.id.data(using: .utf8),
+                                title: event.note,
+                                type: pumpEventType
+                            )
+                        } else {
+                            return nil
+                        }
+                    }
+
+                    return (insulinDoseEvents, pumpEvents)
                 }
 
-                self.processQueue.async {
-                    tidepoolService.uploadDoseData(created: insulinDoseEvents, deleted: []) { result in
-                        switch result {
-                        case let .failure(error):
-                            debug(.nightscout, "Error synchronizing dose data with Tidepool: \(String(describing: error))")
-                        case .success:
-                            debug(.nightscout, "Success synchronizing dose data. Upload to Tidepool complete.")
-                            Task {
-                                let insulinEvents = events.filter {
-                                    $0.type == .tempBasal || $0.type == .tempBasalDuration || $0.type == .bolus
-                                }
-                                await self.updateInsulinAsUploaded(insulinEvents)
-                            }
-                        }
-                    }
-
-                    tidepoolService.uploadPumpEventData(pumpEvents) { result in
-                        switch result {
-                        case let .failure(error):
-                            debug(.nightscout, "Error synchronizing pump events data: \(String(describing: error))")
-                        case .success:
-                            debug(.nightscout, "Success synchronizing pump events data. Upload to Tidepool complete.")
-                            Task {
-                                let pumpEventType = events.map { $0.type.mapEventTypeToPumpEventType() }
-                                let pumpEvents = events.filter { _ in pumpEventType.contains(pumpEventType) }
-
-                                await self.updateInsulinAsUploaded(pumpEvents)
-                            }
-                        }
-                    }
+            let doseResult = await TidepoolUploadSerializer.awaitUpload("dose") {
+                try await tidepoolService.uploadDoseData(created: insulinDoseEvents, deleted: [])
+            }
+            switch doseResult {
+            case .success:
+                info(.tidepool, "Uploaded \(insulinDoseEvents.count) dose entries to Tidepool")
+                let insulinEvents = events.filter {
+                    $0.type == .tempBasal || $0.type == .tempBasalDuration || $0.type == .bolus
                 }
+                await updateInsulinAsUploaded(insulinEvents)
+            case let .failure(error):
+                warning(.tidepool, "Tidepool upload of \(insulinDoseEvents.count) dose entries failed", error: error)
+            }
+
+            guard await uploadSerializer.isCurrent(generation) else { return }
+
+            let pumpResult = await TidepoolUploadSerializer.awaitUpload("pumpEvents") {
+                try await tidepoolService.uploadPumpEventData(pumpEvents)
+            }
+            switch pumpResult {
+            case .success:
+                info(.tidepool, "Uploaded \(pumpEvents.count) pump events to Tidepool")
+                let pumpEventsToMark = events.filter { $0.type.mapEventTypeToPumpEventType() != nil }
+                await updateInsulinAsUploaded(pumpEventsToMark)
+            case let .failure(error):
+                warning(.tidepool, "Tidepool upload of \(pumpEvents.count) pump events failed", error: error)
             }
         } catch {
-            debug(.service, "Error fetching temp basal entries: \(error)")
+            warning(.tidepool, "Failed to prepare dose entries for Tidepool upload", error: error)
         }
     }
 
     private func updateInsulinAsUploaded(_ insulin: [PumpHistoryEvent]) async {
-        await backgroundContext.perform {
+        let context = CoreDataStack.shared.newTaskContext()
+        context.name = "updateInsulinAsUploaded"
+        await context.perform {
             let ids = insulin.map(\.id) as NSArray
             let fetchRequest: NSFetchRequest<PumpEventStored> = PumpEventStored.fetchRequest()
             fetchRequest.predicate = NSPredicate(format: "id IN %@", ids)
 
             do {
-                let results = try self.backgroundContext.fetch(fetchRequest)
+                let results = try context.fetch(fetchRequest)
                 for result in results {
                     result.isUploadedToTidepool = true
                 }
 
-                guard self.backgroundContext.hasChanges else { return }
-                try self.backgroundContext.save()
+                guard context.hasChanges else { return }
+                try context.save()
             } catch let error as NSError {
-                debugPrint(
-                    "\(DebuggingIdentifiers.failed) \(#file) \(#function) Failed to update isUploadedToTidepool: \(error.userInfo)"
-                )
+                warning(.storage, "Failed to mark pump events as uploaded to Tidepool", error: error)
             }
         }
     }
@@ -462,16 +592,20 @@ extension BaseTidepoolManager {
             startDate: at,
             value: Double(amount),
             unit: .units,
+            decisionId: nil,
             syncIdentifier: id
         )]
 
-        processQueue.async {
-            tidepoolService.uploadDoseData(created: [], deleted: doseDataToDelete) { result in
+        Task { [weak self] in
+            await self?.uploadSerializer.enqueue(.doseDelete) { _ in
+                let result = await TidepoolUploadSerializer.awaitUpload("dose-delete") {
+                    try await tidepoolService.uploadDoseData(created: [], deleted: doseDataToDelete)
+                }
                 switch result {
-                case let .failure(error):
-                    debug(.nightscout, "Error synchronizing Dose delete data: \(String(describing: error))")
                 case .success:
-                    debug(.nightscout, "Success synchronizing Dose delete data")
+                    debug(.tidepool, "Dose deletion synced to Tidepool")
+                case let .failure(error):
+                    warning(.tidepool, "Tidepool dose deletion failed", error: error)
                 }
             }
         }
@@ -480,85 +614,103 @@ extension BaseTidepoolManager {
 
 /// Insulin Helper Functions
 extension BaseTidepoolManager {
+    /// Insulin type recorded with the dose; the pump's current type is only a
+    /// fallback for rows stored before it was persisted per event.
+    private func insulinType(for storedIdentifier: String?) -> InsulinType? {
+        if let storedIdentifier, let insulinType = InsulinType(identifier: storedIdentifier) {
+            return insulinType
+        }
+        return apsManager.pumpManager?.status.insulinType
+    }
+
+    private func insulinType(for event: PumpHistoryEvent) -> InsulinType? {
+        // external doses are not the pump's insulin, so don't fall back to its type
+        guard event.isExternal != true else { return nil }
+        return insulinType(for: event.insulinType)
+    }
+
     private func processTempBasalEvent(
         _ event: PumpHistoryEvent,
         existingTempBasalEntries: [PumpEventStored]
     ) -> [DoseEntry] {
         var insulinDoseEvents: [DoseEntry] = []
 
-        backgroundContext.performAndWait {
-            // Loop through the pump history events within the background context
-            guard let duration = event.duration, let amount = event.amount,
-                  let currentBasalRate = self.getCurrentBasalRate()
-            else {
-                return
-            }
-            let value = (Decimal(duration) / 60.0) * amount
+        // Caller (uploadDose) already executes within context.perform, so we run directly here
+        guard let duration = event.duration, let amount = event.amount,
+              let currentBasalRate = getCurrentBasalRate()
+        else {
+            return insulinDoseEvents
+        }
+        // pump-reported delivery wins; rate x duration is the fallback
+        let value = event.deliveredUnits ?? (Decimal(duration) / 60.0) * amount
 
-            // Find the corresponding temp basal entry in existingTempBasalEntries
-            if let matchingEntryIndex = existingTempBasalEntries.firstIndex(where: { $0.timestamp == event.timestamp }) {
-                // Check for a predecessor (the entry before the matching entry)
-                let predecessorIndex = matchingEntryIndex - 1
-                if predecessorIndex >= 0 {
-                    let predecessorEntry = existingTempBasalEntries[predecessorIndex]
-                    if let predecessorTimestamp = predecessorEntry.timestamp,
-                       let predecessorEntrySyncIdentifier = predecessorEntry.id
-                    {
-                        let predecessorEndDate = predecessorTimestamp
-                            .addingTimeInterval(TimeInterval(
-                                Int(predecessorEntry.tempBasal?.duration ?? 0) *
-                                    60
-                            )) // parse duration to minutes
+        // Find the corresponding temp basal entry in existingTempBasalEntries
+        if let matchingEntryIndex = existingTempBasalEntries.firstIndex(where: { $0.timestamp == event.timestamp }) {
+            // Check for a predecessor (the entry before the matching entry)
+            let predecessorIndex = matchingEntryIndex - 1
+            if predecessorIndex >= 0 {
+                let predecessorEntry = existingTempBasalEntries[predecessorIndex]
+                if let predecessorTimestamp = predecessorEntry.timestamp,
+                   let predecessorEntrySyncIdentifier = predecessorEntry.id
+                {
+                    let predecessorEndDate = predecessorTimestamp
+                        .addingTimeInterval(TimeInterval(
+                            Int(predecessorEntry.tempBasal?.duration ?? 0) *
+                                60
+                        )) // parse duration to minutes
 
-                        // If the predecessor's end date is later than the current event's start date, adjust it
-                        if predecessorEndDate > event.timestamp {
-                            let adjustedEndDate = event.timestamp
-                            let adjustedDuration = adjustedEndDate.timeIntervalSince(predecessorTimestamp)
-                            let adjustedDeliveredUnits = (adjustedDuration / 3600) *
-                                Double(truncating: predecessorEntry.tempBasal?.rate ?? 0)
+                    // If the predecessor's end date is later than the current event's start date, adjust it
+                    if predecessorEndDate > event.timestamp {
+                        let adjustedEndDate = event.timestamp
+                        let adjustedDuration = adjustedEndDate.timeIntervalSince(predecessorTimestamp)
+                        // a finalized row already reports what the truncated span delivered
+                        let adjustedDeliveredUnits = predecessorEntry.tempBasal?.deliveredUnits
+                            .map { Double(truncating: $0) }
+                            ?? (adjustedDuration / 3600) * Double(truncating: predecessorEntry.tempBasal?.rate ?? 0)
 
-                            // Create updated predecessor dose entry
-                            let updatedPredecessorEntry = DoseEntry(
-                                type: .tempBasal,
-                                startDate: predecessorTimestamp,
-                                endDate: adjustedEndDate,
-                                value: adjustedDeliveredUnits,
-                                unit: .units,
-                                deliveredUnits: adjustedDeliveredUnits,
-                                syncIdentifier: predecessorEntrySyncIdentifier,
-                                insulinType: self.apsManager.pumpManager?.status.insulinType ?? nil,
-                                automatic: true,
-                                manuallyEntered: false,
-                                isMutable: false
-                            )
-                            // Add the updated predecessor entry to the result
-                            insulinDoseEvents.append(updatedPredecessorEntry)
-                        }
+                        // Create updated predecessor dose entry
+                        let updatedPredecessorEntry = DoseEntry(
+                            type: .tempBasal,
+                            startDate: predecessorTimestamp,
+                            endDate: adjustedEndDate,
+                            value: adjustedDeliveredUnits,
+                            unit: .units,
+                            decisionId: nil,
+                            deliveredUnits: adjustedDeliveredUnits,
+                            syncIdentifier: predecessorEntrySyncIdentifier,
+                            insulinType: insulinType(for: predecessorEntry.insulinType),
+                            automatic: true,
+                            manuallyEntered: false,
+                            isMutable: false
+                        )
+                        // Add the updated predecessor entry to the result
+                        insulinDoseEvents.append(updatedPredecessorEntry)
                     }
                 }
-
-                // Create a new dose entry for the current event
-                let currentEndDate = event.timestamp.addingTimeInterval(TimeInterval(minutes: Double(duration)))
-                let newDoseEntry = DoseEntry(
-                    type: .tempBasal,
-                    startDate: event.timestamp,
-                    endDate: currentEndDate,
-                    value: Double(value),
-                    unit: .units,
-                    deliveredUnits: Double(value),
-                    syncIdentifier: event.id,
-                    scheduledBasalRate: HKQuantity(
-                        unit: .internationalUnitsPerHour,
-                        doubleValue: Double(currentBasalRate.rate)
-                    ),
-                    insulinType: self.apsManager.pumpManager?.status.insulinType ?? nil,
-                    automatic: true,
-                    manuallyEntered: false,
-                    isMutable: false
-                )
-                // Add the new event entry to the result
-                insulinDoseEvents.append(newDoseEntry)
             }
+
+            // Create a new dose entry for the current event
+            let currentEndDate = event.timestamp.addingTimeInterval(TimeInterval(minutes: Double(duration)))
+            let newDoseEntry = DoseEntry(
+                type: .tempBasal,
+                startDate: event.timestamp,
+                endDate: currentEndDate,
+                value: Double(value),
+                unit: .units,
+                decisionId: nil,
+                deliveredUnits: Double(value),
+                syncIdentifier: event.id,
+                scheduledBasalRate: LoopQuantity(
+                    unit: .internationalUnitsPerHour,
+                    doubleValue: Double(currentBasalRate.rate)
+                ),
+                insulinType: insulinType(for: event),
+                automatic: true,
+                manuallyEntered: false,
+                isMutable: false
+            )
+            // Add the new event entry to the result
+            insulinDoseEvents.append(newDoseEntry)
         }
 
         return insulinDoseEvents
@@ -576,7 +728,7 @@ extension BaseTidepoolManager {
 
         for (index, entry) in basalEntries.enumerated() {
             guard let entryTime = TherapySettingsUtil.parseTime(entry.start) else {
-                debug(.default, "Invalid entry start time: \(entry.start)")
+                warning(.settings, "Basal profile entry has invalid start time \(entry.start)")
                 continue
             }
 
@@ -615,59 +767,64 @@ extension BaseTidepoolManager {
 /// Glucose Upload Functionality
 extension BaseTidepoolManager {
     func uploadGlucose() async {
-        do {
-            let glucose = try await glucoseStorage.getGlucoseNotYetUploadedToTidepool()
-            uploadGlucose(glucose)
-
-            let manualGlucose = try await glucoseStorage.getManualGlucoseNotYetUploadedToTidepool()
-            uploadGlucose(manualGlucose)
-        } catch {
-            debug(.service, "Error fetching glucose data: \(error)")
+        guard tidepoolService != nil else { return }
+        await uploadSerializer.enqueue(.glucose) { [weak self] generation in
+            await self?.performGlucoseUpload(generation: generation)
         }
     }
 
-    func uploadGlucose(_ glucose: [StoredGlucoseSample]) {
-        guard !glucose.isEmpty, let tidepoolService = self.tidepoolService else { return }
+    /// Runs inside the serializer; fetches pending samples (CGM and manual) at run time so
+    /// coalesced requests lose nothing.
+    private func performGlucoseUpload(generation: Int) async {
+        guard let tidepoolService = self.tidepoolService else { return }
 
-        let chunks = glucose.chunks(ofCount: tidepoolService.glucoseDataLimit ?? 100)
+        let glucose: [StoredGlucoseSample]
+        do {
+            let cgmGlucose = try await glucoseStorage.getGlucoseNotYetUploadedToTidepool()
+            let manualGlucose = try await glucoseStorage.getManualGlucoseNotYetUploadedToTidepool()
+            glucose = cgmGlucose + manualGlucose
+        } catch {
+            warning(.tidepool, "Failed to load pending glucose for Tidepool upload", error: error)
+            return
+        }
+        guard !glucose.isEmpty else { return }
 
-        processQueue.async {
-            for chunk in chunks {
-                tidepoolService.uploadGlucoseData(chunk) { result in
-                    switch result {
-                    case .success:
-                        debug(.nightscout, "Success synchronizing glucose data")
+        for chunk in glucose.chunks(ofCount: tidepoolService.glucoseDataLimit ?? 100) {
+            guard await uploadSerializer.isCurrent(generation) else { return }
 
-                        // After successful upload, update the isUploadedToTidepool flag in Core Data
-                        Task {
-                            await self.updateGlucoseAsUploaded(glucose)
-                        }
-                    case let .failure(error):
-                        debug(.nightscout, "Error synchronizing glucose data: \(String(describing: error))")
-                    }
-                }
+            let result = await TidepoolUploadSerializer.awaitUpload("glucose") {
+                try await tidepoolService.uploadGlucoseData(chunk)
+            }
+
+            switch result {
+            case .success:
+                info(.tidepool, "Uploaded \(chunk.count) glucose values to Tidepool")
+                // After successful upload, update the isUploadedToTidepool flag in Core Data
+                await updateGlucoseAsUploaded(Array(chunk))
+            case let .failure(error):
+                warning(.tidepool, "Tidepool upload of \(chunk.count) glucose values failed", error: error)
             }
         }
     }
 
     private func updateGlucoseAsUploaded(_ glucose: [StoredGlucoseSample]) async {
-        await backgroundContext.perform {
+        let context = CoreDataStack.shared.newTaskContext()
+        context.name = "updateGlucoseAsUploaded"
+        await context.perform {
             let ids = glucose.map(\.syncIdentifier) as NSArray
             let fetchRequest: NSFetchRequest<GlucoseStored> = GlucoseStored.fetchRequest()
             fetchRequest.predicate = NSPredicate(format: "id IN %@", ids)
 
             do {
-                let results = try self.backgroundContext.fetch(fetchRequest)
+                let results = try context.fetch(fetchRequest)
                 for result in results {
                     result.isUploadedToTidepool = true
                 }
 
-                guard self.backgroundContext.hasChanges else { return }
-                try self.backgroundContext.save()
+                guard context.hasChanges else { return }
+                try context.save()
             } catch let error as NSError {
-                debugPrint(
-                    "\(DebuggingIdentifiers.failed) \(#file) \(#function) Failed to update isUploadedToTidepool: \(error.userInfo)"
-                )
+                warning(.storage, "Failed to mark glucose as uploaded to Tidepool", error: error)
             }
         }
     }
@@ -698,6 +855,15 @@ extension BaseTidepoolManager {
     }
 
     func uploadSettings() async {
+        guard tidepoolService is TidepoolService else { return }
+        await uploadSerializer.enqueue(.settings) { [weak self] _ in
+            await self?.performSettingsUpload()
+        }
+    }
+
+    /// Runs inside the serializer; builds the payload at run time so a coalesced request
+    /// uploads the latest settings state.
+    private func performSettingsUpload() async {
         guard let tidepoolService = self.tidepoolService as? TidepoolService else {
             return
         }
@@ -710,15 +876,14 @@ extension BaseTidepoolManager {
             return
         }
 
-        processQueue.async {
-            tidepoolService.uploadSettingsData([settings]) { result in
-                switch result {
-                case .success:
-                    debug(.service, "Settings uploaded to Tidepool (syncId: \(settings.syncIdentifier))")
-                case let .failure(error):
-                    debug(.service, "Failed to upload settings to Tidepool: \(error)")
-                }
-            }
+        let result = await TidepoolUploadSerializer.awaitUpload("settings") {
+            try await tidepoolService.uploadSettingsData([settings])
+        }
+        switch result {
+        case .success:
+            info(.tidepool, "Settings uploaded to Tidepool")
+        case let .failure(error):
+            warning(.tidepool, "Tidepool settings upload failed", error: error)
         }
     }
 }
@@ -729,13 +894,13 @@ extension BaseTidepoolManager: SettingsObserver {
     func settingsDidChange(_ settings: TrioSettings) {
         // Only trigger upload when therapy-relevant properties change.
         // TrioSettings has ~56 properties, most are UI-only (badges, colors, etc.).
-        let closedLoopChanged = lastClosedLoop != settings.closedLoop
+        let dosingModeChanged = lastDosingMode != settings.dosingMode
         let unitsChanged = lastUnits != settings.units
 
-        lastClosedLoop = settings.closedLoop
+        lastDosingMode = settings.dosingMode
         lastUnits = settings.units
 
-        guard closedLoopChanged || unitsChanged else { return }
+        guard dosingModeChanged || unitsChanged else { return }
         scheduleSettingsUpload()
     }
 }
@@ -750,7 +915,12 @@ extension BaseTidepoolManager: StatefulPluggableDelegate {
     func pluginDidUpdateState(_: LoopKit.StatefulPluggable) {}
 
     func pluginWantsDeletion(_: LoopKit.StatefulPluggable) {
+        // deleteService() logs out right after, which would raise the re-login alert
+        tidepoolService?.serviceDelegate = nil
         tidepoolService = nil
+        sessionSubscription = nil
+        setLoginRequired(false)
+        trioAlertManager.retractAlert(identifier: Self.authenticationAlertIdentifier)
     }
 }
 
@@ -769,7 +939,7 @@ extension BaseTidepoolManager {
             ),
             let bgTargets: BGTargets = storage.retrieve(OpenAPS.Settings.bgTargets, as: BGTargets.self)
         else {
-            debug(.service, "Failed to load Trio therapy settings for Tidepool upload")
+            warning(.tidepool, "Tidepool settings upload skipped: therapy settings could not be loaded")
             return nil
         }
 
@@ -782,7 +952,7 @@ extension BaseTidepoolManager {
         let glucoseTargetRangeSchedule = convertBGTargets(bgTargets)
 
         let pumpDevice = apsManager.pumpManager?.status.device
-        let bgUnit: HKUnit = settingsManager.settings.units == .mmolL ? .millimolesPerLiter : .milligramsPerDeciliter
+        let bgUnit: LoopUnit = settingsManager.settings.units == .mmolL ? .millimolesPerLiter : .milligramsPerDeciliter
 
         // threshold_setting is always stored in mg/dL; TidepoolServiceKit calls
         // convertTo(unit:) internally, so we pass it through in its native unit
@@ -794,13 +964,10 @@ extension BaseTidepoolManager {
         return StoredSettings(
             date: Date(),
             controllerTimeZone: TimeZone.current,
-            dosingEnabled: settingsManager.settings.closedLoop,
+            dosingEnabled: settingsManager.settings.dosingMode.automation != .off,
             glucoseTargetRangeSchedule: glucoseTargetRangeSchedule,
             preMealTargetRange: nil,
-            workoutTargetRange: nil,
-            overridePresets: nil,
-            scheduleOverride: nil,
-            preMealOverride: nil,
+            overridePresets: [],
             maximumBasalRatePerHour: Double(pumpSettings.maxBasal),
             maximumBolus: Double(pumpSettings.maxBolus),
             suspendThreshold: suspendThreshold,
@@ -821,7 +988,7 @@ extension BaseTidepoolManager {
                 bgTargets: bgTargets,
                 pumpSettings: pumpSettings,
                 preferences: preferences,
-                dosingEnabled: settingsManager.settings.closedLoop
+                dosingMode: settingsManager.settings.dosingMode
             )
         )
     }
@@ -839,12 +1006,12 @@ extension BaseTidepoolManager {
             let startTime = TimeInterval(entry.offset * 60)
             return RepeatingScheduleValue(startTime: startTime, value: Double(entry.ratio))
         }
-        return CarbRatioSchedule(unit: .gram(), dailyItems: items, timeZone: TimeZone.current)
+        return CarbRatioSchedule(unit: .gram, dailyItems: items, timeZone: TimeZone.current)
     }
 
     private func convertInsulinSensitivities(_ sensitivities: InsulinSensitivities) -> InsulinSensitivitySchedule? {
         // sensitivities.units comes from the data model itself, not the user's display preference
-        let unit: HKUnit = sensitivities.units == .mgdL ? .milligramsPerDeciliter : .millimolesPerLiter
+        let unit: LoopUnit = sensitivities.units == .mgdL ? .milligramsPerDeciliter : .millimolesPerLiter
         let items = sensitivities.sensitivities.map { entry in
             let startTime = TimeInterval(entry.offset * 60)
             return RepeatingScheduleValue(startTime: startTime, value: Double(entry.sensitivity))
@@ -854,7 +1021,7 @@ extension BaseTidepoolManager {
 
     private func convertBGTargets(_ bgTargets: BGTargets) -> GlucoseRangeSchedule? {
         // bgTargets.units comes from the data model itself, not the user's display preference
-        let unit: HKUnit = bgTargets.units == .mgdL ? .milligramsPerDeciliter : .millimolesPerLiter
+        let unit: LoopUnit = bgTargets.units == .mgdL ? .milligramsPerDeciliter : .millimolesPerLiter
         let items = bgTargets.targets.map { entry in
             let startTime = TimeInterval(entry.offset * 60)
             let minValue = Double(entry.low)
@@ -910,7 +1077,7 @@ extension BaseTidepoolManager {
         bgTargets: BGTargets,
         pumpSettings: PumpSettings,
         preferences: Preferences?,
-        dosingEnabled: Bool
+        dosingMode: DosingMode
     ) -> UUID {
         var hasher = SHA256()
 
@@ -934,7 +1101,7 @@ extension BaseTidepoolManager {
             hasher.update(data: Data("threshold:\(prefs.threshold_setting)".utf8))
         }
 
-        hasher.update(data: Data("dosingEnabled:\(dosingEnabled)".utf8))
+        hasher.update(data: Data("dosingMode:\(dosingMode.rawValue)".utf8))
 
         let digest = hasher.finalize()
         let bytes = Array(digest.prefix(16))

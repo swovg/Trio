@@ -76,7 +76,7 @@ enum SettingItems {
         SettingItem(
             title: "Apple Watch",
             view: .watch,
-            searchContents: ["Display on Watch", "Show Protein and Fat", "Confirm Bolus Faster"],
+            searchContents: ["Display on Watch", "Show Protein and Fat", "Confirm Bolus Faster", "Watch Usage Mode"],
             path: ["Devices", "Smart Watch", "Apple Watch"]
         ),
         SettingItem(
@@ -113,7 +113,19 @@ enum SettingItems {
         SettingItem(title: "ISF", view: .isfEditor, path: ["Therapy Settings"]),
         SettingItem(title: "Carb Ratios", view: .crEditor, path: ["Therapy Settings"]),
         SettingItem(title: "CR", view: .crEditor, path: ["Therapy Settings"]),
-        SettingItem(title: "Glucose Targets", view: .targetsEditor, path: ["Therapy Settings"])
+        SettingItem(title: "Glucose Targets", view: .targetsEditor, path: ["Therapy Settings"]),
+        SettingItem(
+            title: "Therapy Profiles",
+            view: .therapyProfiles,
+            searchContents: ["Profiles", "Activate Profile", "Save Current Settings as New Profile"],
+            path: ["Therapy Settings"]
+        ),
+        SettingItem(
+            title: "Scheduled Switches",
+            view: .therapyProfiles,
+            searchContents: ["Schedule", "Automatic Switch", "Add Scheduled Switch"],
+            path: ["Therapy Settings", "Therapy Profiles"]
+        )
     ]
 
     static let algorithmItems = [
@@ -223,7 +235,13 @@ enum SettingItems {
                 "Enable Super Bolus": "Enable Super Bolus Option",
                 "Super Bolus Factor": "Enable Super Bolus Option"
             ],
-            path: ["Features", "Bolus Calculator"]
+            path: ["Features", "Treatments", "Bolus Calculator"]
+        ),
+        SettingItem(
+            title: "Quick-Pick Treatments",
+            view: .quickPickTreatmentsConfig,
+            searchContents: ["Enable Quick-Pick Treatments"],
+            path: ["Features", "Treatments", "Quick-Pick Treatments"]
         ),
         SettingItem(
             title: "Meal Settings",
@@ -247,7 +265,7 @@ enum SettingItems {
                 "Fat and Protein Percentage": "Enable Fat and Protein Entries",
                 "FPU": "Enable Fat and Protein Entries"
             ],
-            path: ["Features", "Meal Settings"]
+            path: ["Features", "Treatments", "Meal Settings"]
         ),
         SettingItem(
             title: "Shortcuts",
@@ -283,9 +301,13 @@ enum SettingItems {
                 "Dark Scheme",
                 "Light Scheme",
                 "Glucose Color Scheme",
+                "TIR Lower Threshold",
+                "Standard Lower Threshold",
+                "Extended Lower Threshold",
                 "Time in Range Type",
                 "Time in Tight Range (TITR)",
                 "Time in Normoglycemia (TING)",
+                "Home Statistics Range",
                 "X-Axis Interval Step",
                 "Require Adjustments Confirmation"
             ],
@@ -296,8 +318,11 @@ enum SettingItems {
                 "Lines": "Forecast Display Type",
                 "Dark Mode": "Appearance",
                 "Light Mode": "Appearance",
-                "Time in Tight Range (TITR)": "Time in Range Type",
-                "Time in Normoglycemia (TING)": "Time in Range Type",
+                "Standard Lower Threshold": "TIR Lower Threshold",
+                "Extended Lower Threshold": "TIR Lower Threshold",
+                "Time in Range Type": "TIR Lower Threshold",
+                "Time in Tight Range (TITR)": "TIR Lower Threshold",
+                "Time in Normoglycemia (TING)": "TIR Lower Threshold",
                 "Dark Scheme": "Appearance",
                 "Light Scheme": "Appearance",
                 "X-Axis Interval Step": "Show X-Axis Grid Lines",
@@ -322,31 +347,57 @@ enum SettingItems {
     static let notificationItems = [
         SettingItem(title: "Manage iOS Preferences", view: .notificationSettings),
         SettingItem(
-            title: "Trio Notifications",
-            view: .glucoseNotificationSettings,
+            title: "Glucose Alarms",
+            view: .glucoseAlerts,
             searchContents: [
-                "Always Notify Pump",
-                "Always Notify CGM",
-                "Always Notify Carb",
-                "Always Notify Algorithm",
-                "Show Glucose App Badge",
-                "Glucose Notifications",
-                "Add Glucose Source to Alarm",
-                "Low Glucose Alarm Limit",
-                "High Glucose Alarm Limit"
+                "Urgent Low Glucose",
+                "Low Glucose",
+                "Forecasted Low Glucose",
+                "High Glucose",
+                "Day & Night",
+                "Alert Sound",
+                "Override Silence",
+                "Show Glucose App Badge"
             ],
-            scrollTargetLabels: [
-                "Low Glucose Alarm Limit": "Glucose Notifications",
-                "High Glucose Alarm Limit": "Glucose Notifications"
+            path: ["Notifications", "Glucose Alarms"]
+        ),
+        SettingItem(
+            title: "Device Alarms",
+            view: .deviceAlarms,
+            searchContents: [
+                "Critical",
+                "Time-Sensitive",
+                "Normal",
+                "Occlusion",
+                "Pump Fault",
+                "Hardware Fault",
+                "Reservoir",
+                "Battery",
+                "Bolus Failed",
+                "Pod",
+                "Sensor Failure",
+                "Sensor Stopped",
+                "Calibration",
+                "Signal Loss",
+                "Device Expired",
+                "Not Looping",
+                "Algorithm"
             ],
-            path: ["Notifications", "Trio Notifications"] // Glucose
+            path: ["Notifications", "Device Alarms"]
+        ),
+        SettingItem(
+            title: "Day & Night Windows",
+            view: .alarmWindows,
+            searchContents: ["Day Starts", "Night Starts", "Day & Night"],
+            path: ["Notifications", "Day & Night Windows"]
         ),
         SettingItem(
             title: "Live Activity",
             view: .liveActivitySettings,
             searchContents: [
                 "Enable Live Activity",
-                "Lock Screen Widget Style"
+                "Lock Screen Widget Style",
+                "Widget Configuration"
             ],
             path: ["Notifications", "Live Activity"]
         ),
@@ -378,7 +429,8 @@ enum SettingItems {
             view: .nighscoutConfig,
             searchContents: [
                 "Allow Uploading to Nightscout",
-                "Upload Glucose"
+                "Upload Glucose",
+                "Upload CGM Sensor States"
             ],
             path: ["Services", "Nightscout", "Upload"]
         ),

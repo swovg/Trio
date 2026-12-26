@@ -35,6 +35,7 @@ extension Onboarding.StateModel {
             } receiveValue: {
                 self.keychain.setValue(self.nightscoutUrl, forKey: NightscoutConfig.Config.urlKey)
                 self.keychain.setValue(self.nightscoutSecret, forKey: NightscoutConfig.Config.secretKey)
+                NightscoutObjectIdStore.shared.snapshot()
                 self.isConnectedToNS = true
             }
             .store(in: &lifetime)
@@ -58,16 +59,33 @@ extension Onboarding.StateModel {
         nightscoutImportStatus = .running
 
         do {
-            guard let fetchedProfile = await nightscoutManager.importSettings() else {
+            guard let fetchedStore = await nightscoutManager.importSettings(),
+                  let activeKey = fetchedStore.activeStoreKey,
+                  let fetchedProfile = fetchedStore.store[activeKey]
+            else {
                 throw NSError(
                     domain: "ImportError",
                     code: 1,
                     userInfo: [NSLocalizedDescriptionKey: "Cannot find the Nightscout Profile named \"default\"."]
                 )
             }
+            let profileImport = NightscoutProfileImport(store: fetchedStore)
+            if let problem = profileImport.activeProblem {
+                throw NSError(
+                    domain: "ImportError",
+                    code: 6,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: String(
+                            localized: "The active Nightscout profile \(activeKey) can not be imported: \(problem)"
+                        )
+                    ]
+                )
+            }
+
+            let fetchedUnits = fetchedProfile.units ?? fetchedStore.units ?? ""
 
             // determine, i.e. guesstimate, whether fetched values are mmol/L or mg/dL values
-            let shouldConvertToMgdL = fetchedProfile.units.contains("mmol") || fetchedProfile.target_low
+            let shouldConvertToMgdL = fetchedUnits.contains("mmol") || fetchedProfile.target_low
                 .contains(where: { $0.value <= 39 }) || fetchedProfile.target_high.contains(where: { $0.value <= 39 })
 
             // Carb Ratios
@@ -119,8 +137,7 @@ extension Onboarding.StateModel {
             // Sensitivities
             let sensitivities = fetchedProfile.sens.map { sensitivity in
                 InsulinSensitivityEntry(
-                    sensitivity: shouldConvertToMgdL ? correctUnitParsingOffsets(sensitivity.value.asMgdL) : sensitivity
-                        .value,
+                    sensitivity: shouldConvertToMgdL ? sensitivity.value.asMgdL : sensitivity.value,
                     offset: offset(sensitivity.time) / 60,
                     start: sensitivity.time
                 )
@@ -143,8 +160,8 @@ extension Onboarding.StateModel {
             // Targets
             let targets = fetchedProfile.target_low.map { target in
                 BGTargetEntry(
-                    low: shouldConvertToMgdL ? correctUnitParsingOffsets(target.value.asMgdL) : target.value,
-                    high: shouldConvertToMgdL ? correctUnitParsingOffsets(target.value.asMgdL) : target.value,
+                    low: shouldConvertToMgdL ? target.value.asMgdL : target.value,
+                    high: shouldConvertToMgdL ? target.value.asMgdL : target.value,
                     start: target.time,
                     offset: offset(target.time) / 60
                 )
@@ -158,14 +175,15 @@ extension Onboarding.StateModel {
                 basals: basals,
                 carbRatios: carbratiosProfile,
                 sensitivities: sensitivitiesProfile,
-                userPreferredUnitsFromImport: fetchedProfile.units,
+                userPreferredUnitsFromImport: fetchedUnits,
+                profileImport: profileImport,
                 currentStep: currentStep
             )
         } catch {
             await MainActor.run {
                 self.nightscoutImportError = NightscoutImportError(message: error.localizedDescription)
                 self.nightscoutImportStatus = .failed
-                debug(.service, "Settings import failed with error: \(error)")
+                warning(.settings, "Importing settings from Nightscout failed", error: error)
             }
         }
     }
@@ -176,8 +194,11 @@ extension Onboarding.StateModel {
         carbRatios carbratiosProfile: CarbRatios,
         sensitivities sensitivitiesProfile: InsulinSensitivities,
         userPreferredUnitsFromImport: String,
+        profileImport: NightscoutProfileImport,
         currentStep: Binding<OnboardingStep>
     ) {
+        importedTherapyProfiles = profileImport
+
         /// First, very important: assign `units` so that `xxxRateValues` contain the proper values
         /// and array has the correct number of elements.
         /// If not done here, this may lead to index-out-of-bound errors for users importing mmol/L settings.
@@ -226,16 +247,19 @@ extension Onboarding.StateModel {
         initialISFItems = isfItems
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            self.nightscoutImportStatus = .finished
             // navigate to the next onboarding step
-            if let next = currentStep.wrappedValue.next {
-                currentStep.wrappedValue = next
+            let advance = {
+                if let next = currentStep.wrappedValue.next {
+                    currentStep.wrappedValue = next
+                }
+            }
+            self.skippedImportedProfiles = profileImport.skipped
+            self.continueAfterImport = profileImport.skipped.isEmpty ? nil : advance
+            self.nightscoutImportStatus = .finished
+            if profileImport.skipped.isEmpty {
+                advance()
             }
         }
-    }
-
-    fileprivate func correctUnitParsingOffsets(_ parsedValue: Decimal) -> Decimal {
-        Int(parsedValue) % 2 == 0 ? parsedValue : parsedValue + 1
     }
 
     fileprivate func offset(_ string: String) -> Int {

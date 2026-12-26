@@ -15,20 +15,24 @@ enum Screen: Identifiable, Hashable {
     case isfEditor
     case crEditor
     case targetsEditor
+    case therapyProfiles
+    case therapyProfileDetail(String)
+    case therapyProfileEditor(TherapyProfiles.Editor, profileName: String)
     case treatmentView
-    case manualTempBasal
     case history
     case cgm
     case healthkit
-    case glucoseNotificationSettings
+    case glucoseAlerts
+    case deviceAlarms
+    case alarmWindows
     case mealSettings
     case iconConfig
     case overrideConfig
-    case snooze
     case statistics
     case watch
     case userInterfaceSettings
     case bolusCalculatorConfig
+    case quickPickTreatmentsConfig
     case dynamicISF
     case calibrations
     case shortcutsConfig
@@ -50,6 +54,7 @@ enum Screen: Identifiable, Hashable {
     case unitsAndLimits
     case appDiagnostics
     case settingsExport
+    case treatmentsSettings
 
     var id: Int { String(reflecting: self).hashValue }
 }
@@ -91,10 +96,23 @@ extension Screen {
             CarbRatioEditor.RootView(resolver: resolver)
         case .targetsEditor:
             TargetsEditor.RootView(resolver: resolver)
+        case .therapyProfiles:
+            TherapyProfiles.RootView(resolver: resolver)
+        case let .therapyProfileDetail(name):
+            TherapyProfiles.ProfileRootView(resolver: resolver, profileName: name)
+        case let .therapyProfileEditor(editor, profileName):
+            switch editor {
+            case .basal:
+                BasalProfileEditor.RootView(resolver: resolver, profileName: profileName)
+            case .carbRatio:
+                CarbRatioEditor.RootView(resolver: resolver, profileName: profileName)
+            case .sensitivity:
+                ISFEditor.RootView(resolver: resolver, profileName: profileName)
+            case .target:
+                TargetsEditor.RootView(resolver: resolver, profileName: profileName)
+            }
         case .treatmentView:
             Treatments.RootView(resolver: resolver)
-        case .manualTempBasal:
-            ManualTempBasal.RootView(resolver: resolver)
         case .history:
             History.RootView(resolver: resolver)
         case .cgm:
@@ -105,16 +123,18 @@ extension Screen {
             )
         case .healthkit:
             AppleHealthKit.RootView(resolver: resolver)
-        case .glucoseNotificationSettings:
-            GlucoseNotificationSettings.RootView(resolver: resolver)
+        case .glucoseAlerts:
+            GlucoseAlerts.RootView(resolver: resolver)
+        case .deviceAlarms:
+            DeviceAlarms.RootView(resolver: resolver)
+        case .alarmWindows:
+            AlarmWindows.RootView(resolver: resolver)
         case .mealSettings:
             MealSettings.RootView(resolver: resolver)
         case .iconConfig:
             IconConfig.RootView(resolver: resolver)
         case .overrideConfig:
             Adjustments.RootView(resolver: resolver)
-        case .snooze:
-            Snooze.RootView(resolver: resolver)
         case .watch:
             WatchConfig.RootView(resolver: resolver)
         case .statistics:
@@ -123,6 +143,8 @@ extension Screen {
             UserInterfaceSettings.RootView(resolver: resolver)
         case .bolusCalculatorConfig:
             BolusCalculatorConfig.RootView(resolver: resolver)
+        case .quickPickTreatmentsConfig:
+            QuickPickTreatmentsConfig.RootView(resolver: resolver)
         case .dynamicISF:
             DynamicSettings.RootView(resolver: resolver)
         case .calibrations:
@@ -165,6 +187,8 @@ extension Screen {
             AppDiagnostics.RootView(resolver: resolver)
         case .settingsExport:
             SettingsExport.RootView(resolver: resolver)
+        case .treatmentsSettings:
+            TreatmentsSettingsView(resolver: resolver, state: Settings.StateModel())
         }
     }
 
